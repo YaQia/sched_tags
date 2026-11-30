@@ -1,6 +1,6 @@
 /*===-- sched_tag.h - Source-level Scheduling Instrumentation -------------===*\
 |*                                                                            *|
-|* This header provides the token-based tag API (enter/leave), the memory /   *|
+|* This header provides the token-based tag API (begin/end), the memory /     *|
 |* atomic set helpers (add/clear), and the compatibility `sched_tag_set`      *|
 |* writer plus the `sched_tag_get` / `sched_tag_test_magic` readers.          *|
 |*                                                                            *|
@@ -9,58 +9,56 @@
 |* prctl(PR_SET_SCHED_HINT, &word) and caches the backfilled slot address in  *|
 |* TLS. The kernel stamps the slot header; this side only writes payloads.    *|
 |*                                                                            *|
-|* Tag semantics:                                                            *|
-|*   unshared/atomic/dep magic words are exact 64-bit identity keys          *|
-|*   memory magic words are locality keys (local sketch + global identity)   *|
-|*   unshared      current lock, overwrite + restore (nest by token)          *|
-|*   atomic_dense exact atomic-variable set hash, accumulate + clear/restore  *|
-|*   memory        hot-page locality + read/write mode, enter/leave           *|
-|*   dep           current handoff object + role, overwrite + restore        *|
+|* Tag semantics:                                                             *|
+|*  unshared/atomic/handoff magic words are exact 64-bit identity keys        *|
+|*  memory magic words are locality keys (local sketch + global identity)     *|
+|*  unshared      current lock, begin/end (nest by token)                     *|
+|*  atomic_dense exact atomic-variable set hash, accumulate + clear/restore   *|
+|*  memory        hot-page locality + read/write mode, begin/end              *|
+|*  handoff       current synchronous handoff object, begin/end               *|
 |*                                                                            *|
-|* API shape: every magic-bearing enter_*() takes its key FIRST. Pass NULL     *|
-|* (pointer form) or 0 (id form) to start an empty set or an active tag with   *|
+|* API shape: every magic-bearing *_begin() takes its key FIRST. Pass NULL    *|
+|* (pointer form) or 0 (id form) to start an empty set or an active tag with  *|
 |* no key. The _id variant takes a 64-bit static key instead of a pointer.    *|
-|* Every add_*()/clear_*() returns true only if it changed the tag payload; a *|
+|* Every *_add()/*_clear() returns true only if it changed the tag payload; a *|
 |* false result means the mechanism is unavailable, the key was empty, the    *|
 |* tag was not active, or the key scope did not match.                        *|
 |*                                                                            *|
 |* Usage Examples:                                                            *|
-|*   1. unshared: current lock, nest-safe:                                    *|
-|*      struct sched_tag_unshared t = sched_tag_enter_unshared(&my_mutex);     *|
-|*      critical_section();                                                   *|
-|*      sched_tag_leave_unshared(&t);                                         *|
+|*  1. unshared: current lock, nest-safe:                                     *|
+|*     struct sched_tag_unshared t = sched_tag_unshared_begin(&my_mutex);     *|
+|*     critical_section();                                                    *|
+|*     sched_tag_unshared_end(&t);                                            *|
 |*                                                                            *|
-|*   2. atomic set: seed at enter, add the rest, then restore:                *|
-|*      struct sched_tag_atomic t = sched_tag_enter_atomic(&counter_a);       *|
-|*      sched_tag_add_atomic(&counter_b);                                     *|
-|*      lock_free_region();                                                   *|
-|*      sched_tag_leave_atomic(&t);                                           *|
+|*  2. atomic set: seed at begin, add the rest, then end:                     *|
+|*     struct sched_tag_atomic t = sched_tag_atomic_begin(&counter_a);        *|
+|*     sched_tag_atomic_add(&counter_b);                                      *|
+|*     lock_free_region();                                                    *|
+|*     sched_tag_atomic_end(&t);                                              *|
 |*                                                                            *|
-|*   3. memory local: seed at enter, add more pages, then restore:            *|
-|*      struct sched_tag_memory t =                                           *|
-|*          sched_tag_enter_memory(&hot_page, SCHED_MEMORY_WRITE_HEAVY);       *|
-|*      sched_tag_add_memory(&another_hot_page);                              *|
-|*      sched_tag_leave_memory(&t);                                           *|
+|*  3. memory local: seed at begin, add more pages, then end:                 *|
+|*     struct sched_tag_memory t =                                            *|
+|*         sched_tag_memory_begin(&page, SCHED_HINT_MEMORY_WRITE_HEAVY);      *|
+|*     sched_tag_memory_add(&another_hot_page);                               *|
+|*     sched_tag_memory_end(&t);                                              *|
 |*                                                                            *|
-|*   4. dep: current producer/consumer handoff object + role, nest-safe:      *|
-|*      struct sched_tag_dep t =                                              *|
-|*          sched_tag_enter_dep(&q, SCHED_DEP_CONSUMER);                      *|
-|*      recv(q, ...);                                                         *|
-|*      sched_tag_leave_dep(&t);                                              *|
+|*  4. handoff: current synchronous handoff object:                           *|
+|*     struct sched_tag_handoff t = sched_tag_handoff_begin(&q);              *|
+|*     recv(q, ...);                                                          *|
+|*     sched_tag_handoff_end(&t);                                             *|
 |*                                                                            *|
-|*   5. Cross-process / global identity (all magic tags have an _id variant):  *|
-|*      struct sched_tag_unshared t = sched_tag_enter_unshared_id(0xDEADBEEF); *|
-|*      ...                                                                   *|
-|*      sched_tag_leave_unshared(&t);                                         *|
+|*  5. Cross-process / global identity (all magic tags have an _id variant):  *|
+|*     struct sched_tag_unshared t = sched_tag_unshared_begin_id(0xDEADBEEF); *|
+|*     ...                                                                    *|
+|*     sched_tag_unshared_end(&t);                                            *|
 |*                                                                            *|
-|*   6. Read back / probe (the raw struct is never exposed):                  *|
-|*      uint8_t v      = sched_tag_get(UNSHARED);                             *|
-|*      bool    same   = sched_tag_test_magic(UNSHARED, &my_mutex);           *|
+|*  6. Read back / probe (the raw struct is never exposed):                   *|
+|*     uint8_t v    = sched_tag_get(UNSHARED);                                *|
+|*     bool    same = sched_tag_test_magic(UNSHARED, &my_mutex);              *|
 |*                                                                            *|
 |* Hints are sampled at scheduling hooks. A hint is only observed if it is    *|
 |* active at a hook. Short userspace-only regions may never be observed.      *|
 |* Hints are advisory and must not be used for correctness.                   *|
-|*                                                                            *|
 \*===----------------------------------------------------------------------===*/
 
 /*
@@ -88,7 +86,7 @@ typedef enum {
     MEMORY_DENSE,
     ATOMIC_DENSE,
     UNSHARED,
-    DEP_ROLE
+    HANDOFF
 } sched_tag_type_t;
 
 struct sched_tag_compute {
@@ -110,50 +108,50 @@ struct sched_tag_unshared {
     uint8_t  state;
 };
 
-struct sched_tag_dep {
+struct sched_tag_handoff {
     uint64_t magic;
-    uint8_t  role;
+    uint8_t  state;
 };
 
 /*
  * Scoped tag API.
  *
- * All magic-bearing enter_*() functions take the key first; any tag-specific
- * state (memory mode, dep role) follows it. The pointer form hashes the
- * object identity, the _id form takes a ready 64-bit static key.
+ * All magic-bearing *_begin() functions take the key first; any tag-specific
+ * state (memory mode) follows it. The pointer form hashes the object
+ * identity, the _id form takes a ready 64-bit static key.
  */
-static inline struct sched_tag_compute sched_tag_enter_compute(uint8_t mask);
-static inline void sched_tag_leave_compute(struct sched_tag_compute *t);
+static inline struct sched_tag_compute sched_tag_compute_begin(uint8_t mask);
+static inline void sched_tag_compute_end(struct sched_tag_compute *t);
 
 static inline struct sched_tag_memory
-sched_tag_enter_memory(const void *page, uint8_t state);
+sched_tag_memory_begin(const void *page, uint8_t state);
 static inline struct sched_tag_memory
-sched_tag_enter_memory_id(uint64_t id, uint8_t state);
-static inline bool sched_tag_add_memory(const void *addr);
-static inline bool sched_tag_add_memory_id(uint64_t id);
-static inline bool sched_tag_clear_memory(void);
-static inline void sched_tag_leave_memory(struct sched_tag_memory *t);
+sched_tag_memory_begin_id(uint64_t id, uint8_t state);
+static inline bool sched_tag_memory_add(const void *addr);
+static inline bool sched_tag_memory_add_id(uint64_t id);
+static inline bool sched_tag_memory_clear(void);
+static inline void sched_tag_memory_end(struct sched_tag_memory *t);
 
 static inline struct sched_tag_unshared
-sched_tag_enter_unshared(const void *lock);
+sched_tag_unshared_begin(const void *lock);
 static inline struct sched_tag_unshared
-sched_tag_enter_unshared_id(uint64_t id);
-static inline void sched_tag_leave_unshared(struct sched_tag_unshared *t);
+sched_tag_unshared_begin_id(uint64_t id);
+static inline void sched_tag_unshared_end(struct sched_tag_unshared *t);
 
 static inline struct sched_tag_atomic
-sched_tag_enter_atomic(const void *var);
+sched_tag_atomic_begin(const void *var);
 static inline struct sched_tag_atomic
-sched_tag_enter_atomic_id(uint64_t id);
-static inline bool sched_tag_add_atomic(const void *var);
-static inline bool sched_tag_add_atomic_id(uint64_t id);
-static inline bool sched_tag_clear_atomic(void);
-static inline void sched_tag_leave_atomic(struct sched_tag_atomic *t);
+sched_tag_atomic_begin_id(uint64_t id);
+static inline bool sched_tag_atomic_add(const void *var);
+static inline bool sched_tag_atomic_add_id(uint64_t id);
+static inline bool sched_tag_atomic_clear(void);
+static inline void sched_tag_atomic_end(struct sched_tag_atomic *t);
 
-static inline struct sched_tag_dep
-sched_tag_enter_dep(const void *handoff, uint8_t role);
-static inline struct sched_tag_dep
-sched_tag_enter_dep_id(uint64_t id, uint8_t role);
-static inline void sched_tag_leave_dep(struct sched_tag_dep *t);
+static inline struct sched_tag_handoff
+sched_tag_handoff_begin(const void *handoff);
+static inline struct sched_tag_handoff
+sched_tag_handoff_begin_id(uint64_t id);
+static inline void sched_tag_handoff_end(struct sched_tag_handoff *t);
 
 /* Readers / probes */
 static inline uint8_t sched_tag_get(sched_tag_type_t type);
@@ -284,7 +282,7 @@ static inline uint64_t __sched_tag_memory_page_key(const void *addr)
 /* ------------------------------------------------------------------------- */
 
 static inline struct sched_tag_compute
-sched_tag_enter_compute(uint8_t mask)
+sched_tag_compute_begin(uint8_t mask)
 {
     struct sched_tag_compute t = {0};
     struct sched_hint *h = __sched_hint_slot();
@@ -296,7 +294,7 @@ sched_tag_enter_compute(uint8_t mask)
     return t;
 }
 
-static inline void sched_tag_leave_compute(struct sched_tag_compute *t)
+static inline void sched_tag_compute_end(struct sched_tag_compute *t)
 {
     struct sched_hint *h;
 
@@ -314,7 +312,7 @@ static inline void sched_tag_leave_compute(struct sched_tag_compute *t)
 /* ------------------------------------------------------------------------- */
 
 static inline struct sched_tag_unshared
-__sched_tag_enter_unshared_key(uint64_t key, uint8_t state)
+__sched_tag_unshared_begin_key(uint64_t key, uint8_t state)
 {
     struct sched_tag_unshared t = {0};
     struct sched_hint *h = __sched_hint_slot();
@@ -329,21 +327,21 @@ __sched_tag_enter_unshared_key(uint64_t key, uint8_t state)
 }
 
 static inline struct sched_tag_unshared
-sched_tag_enter_unshared(const void *lock)
+sched_tag_unshared_begin(const void *lock)
 {
-    return __sched_tag_enter_unshared_key(sched_tag_key_ptr(lock),
-                                          SCHED_UNSHARED_HELD);
+    return __sched_tag_unshared_begin_key(sched_tag_key_ptr(lock),
+                                          SCHED_HINT_UNSHARED_HELD);
 }
 
 static inline struct sched_tag_unshared
-sched_tag_enter_unshared_id(uint64_t id)
+sched_tag_unshared_begin_id(uint64_t id)
 {
-    return __sched_tag_enter_unshared_key(id,
-                                          SCHED_UNSHARED_HELD |
-                                          SCHED_UNSHARED_GLOBAL);
+    return __sched_tag_unshared_begin_key(id,
+                                          SCHED_HINT_UNSHARED_HELD |
+                                          SCHED_HINT_UNSHARED_GLOBAL);
 }
 
-static inline void sched_tag_leave_unshared(struct sched_tag_unshared *t)
+static inline void sched_tag_unshared_end(struct sched_tag_unshared *t)
 {
     struct sched_hint *h;
 
@@ -363,7 +361,7 @@ static inline void sched_tag_leave_unshared(struct sched_tag_unshared *t)
 /* ------------------------------------------------------------------------- */
 
 static inline struct sched_tag_atomic
-sched_tag_enter_atomic(const void *var)
+__sched_tag_atomic_begin_key(uint64_t key, uint8_t state)
 {
     struct sched_tag_atomic t = {0};
     struct sched_hint *h = __sched_hint_slot();
@@ -372,37 +370,37 @@ sched_tag_enter_atomic(const void *var)
         return t;
     t.magic = h->atomic_magic;
     t.state = h->atomic_dense;
-    h->atomic_dense = SCHED_ATOMIC_DENSE;
-    /* The key seeds the set; add_atomic() extends it (do not re-add the
-     * same key, XOR would cancel it). NULL starts with an empty set. */
-    h->atomic_magic = sched_tag_key_ptr(var);
+    h->atomic_dense = state;
+    h->atomic_magic = key;
     return t;
 }
 
 static inline struct sched_tag_atomic
-sched_tag_enter_atomic_id(uint64_t id)
+sched_tag_atomic_begin(const void *var)
 {
-    struct sched_tag_atomic t = {0};
-    struct sched_hint *h = __sched_hint_slot();
-
-    if (!h)
-        return t;
-    t.magic = h->atomic_magic;
-    t.state = h->atomic_dense;
-    h->atomic_dense = SCHED_ATOMIC_DENSE | SCHED_ATOMIC_GLOBAL;
-    h->atomic_magic = id;
-    return t;
+    /* The key seeds the set; add_atomic() extends it (do not re-add the
+     * same key, XOR would cancel it). NULL starts with an empty set. */
+    return __sched_tag_atomic_begin_key(sched_tag_key_ptr(var),
+                                        SCHED_HINT_ATOMIC_DENSE);
 }
 
-static inline bool sched_tag_add_atomic_key(uint64_t key)
+static inline struct sched_tag_atomic
+sched_tag_atomic_begin_id(uint64_t id)
+{
+    return __sched_tag_atomic_begin_key(id,
+                                        SCHED_HINT_ATOMIC_DENSE |
+                                        SCHED_HINT_ATOMIC_GLOBAL);
+}
+
+static inline bool sched_tag_atomic_add_key(uint64_t key)
 {
     struct sched_hint *h = __sched_hint_slot();
 
     if (!h || !key)
         return false;
-    if (!(h->atomic_dense & SCHED_ATOMIC_DENSE))
+    if (!(h->atomic_dense & SCHED_HINT_ATOMIC_DENSE))
         return false;
-    if (h->atomic_dense & SCHED_ATOMIC_GLOBAL)
+    if (h->atomic_dense & SCHED_HINT_ATOMIC_GLOBAL)
         return false;
     /* XOR is commutative, so set order does not matter. Each variable must
      * be added exactly once per region (callers should deduplicate). */
@@ -410,40 +408,40 @@ static inline bool sched_tag_add_atomic_key(uint64_t key)
     return true;
 }
 
-static inline bool sched_tag_add_atomic(const void *var)
+static inline bool sched_tag_atomic_add(const void *var)
 {
-    return sched_tag_add_atomic_key(sched_tag_key_ptr(var));
+    return sched_tag_atomic_add_key(sched_tag_key_ptr(var));
 }
 
-static inline bool sched_tag_add_atomic_id(uint64_t id)
+static inline bool sched_tag_atomic_add_id(uint64_t id)
 {
     struct sched_hint *h = __sched_hint_slot();
 
     if (!h || !id)
         return false;
-    if (!(h->atomic_dense & SCHED_ATOMIC_DENSE))
+    if (!(h->atomic_dense & SCHED_HINT_ATOMIC_DENSE))
         return false;
-    if (!(h->atomic_dense & SCHED_ATOMIC_GLOBAL))
+    if (!(h->atomic_dense & SCHED_HINT_ATOMIC_GLOBAL))
         return false;
     h->atomic_magic ^= id;
     return true;
 }
 
-static inline bool sched_tag_clear_atomic(void)
+static inline bool sched_tag_atomic_clear(void)
 {
     struct sched_hint *h = __sched_hint_slot();
     bool had_data;
 
     if (!h)
         return false;
-    had_data = h->atomic_dense != SCHED_ATOMIC_NONE ||
+    had_data = h->atomic_dense != SCHED_HINT_ATOMIC_NONE ||
                h->atomic_magic != 0;
-    h->atomic_dense = SCHED_ATOMIC_NONE;
+    h->atomic_dense = SCHED_HINT_ATOMIC_NONE;
     h->atomic_magic = 0;
     return had_data;
 }
 
-static inline void sched_tag_leave_atomic(struct sched_tag_atomic *t)
+static inline void sched_tag_atomic_end(struct sched_tag_atomic *t)
 {
     struct sched_hint *h;
 
@@ -466,52 +464,53 @@ static inline void sched_tag_leave_atomic(struct sched_tag_atomic *t)
 /* ------------------------------------------------------------------------- */
 
 static inline struct sched_tag_memory
-sched_tag_enter_memory(const void *page, uint8_t state)
+__sched_tag_memory_begin_key(uint64_t key, uint8_t state)
 {
     struct sched_tag_memory t = {0};
     struct sched_hint *h = __sched_hint_slot();
 
     if (!h)
         return t;
-    state &= SCHED_MEMORY_READ_MOSTLY | SCHED_MEMORY_WRITE_HEAVY;
     t.state = h->memory_dense;
     t.magic = h->memory_magic;
     h->memory_dense = state;
-    /* The page seeds the local set; add_memory() extends it (do not re-add
-     * the same page, XOR would cancel it). NULL starts with no key.
-     * state == NONE clears both fields. */
-    h->memory_magic = state ? __sched_tag_memory_page_key(page) : 0;
+    h->memory_magic = key;
     return t;
 }
 
 static inline struct sched_tag_memory
-sched_tag_enter_memory_id(uint64_t id, uint8_t state)
+sched_tag_memory_begin(const void *page, uint8_t state)
 {
-    struct sched_tag_memory t = {0};
-    struct sched_hint *h = __sched_hint_slot();
-
-    if (!h)
-        return t;
-    state &= SCHED_MEMORY_READ_MOSTLY | SCHED_MEMORY_WRITE_HEAVY;
-    t.state = h->memory_dense;
-    t.magic = h->memory_magic;
-    h->memory_dense = state ? (state | SCHED_MEMORY_GLOBAL) :
-                              SCHED_MEMORY_NONE;
-    h->memory_magic = state ? id : 0;
-    return t;
+    state &= SCHED_HINT_MEMORY_READ_MOSTLY | SCHED_HINT_MEMORY_WRITE_HEAVY;
+    /* The page seeds the local set; add_memory() extends it (do not re-add
+     * the same page, XOR would cancel it). NULL starts with no key.
+     * state == NONE clears both fields. */
+    return __sched_tag_memory_begin_key(state ?
+                                        __sched_tag_memory_page_key(page) : 0,
+                                        state);
 }
 
-static inline bool sched_tag_add_memory(const void *addr)
+static inline struct sched_tag_memory
+sched_tag_memory_begin_id(uint64_t id, uint8_t state)
+{
+    state &= SCHED_HINT_MEMORY_READ_MOSTLY | SCHED_HINT_MEMORY_WRITE_HEAVY;
+    return __sched_tag_memory_begin_key(state ? id : 0,
+                                        state ? (state |
+                                                 SCHED_HINT_MEMORY_GLOBAL) :
+                                                SCHED_HINT_MEMORY_NONE);
+}
+
+static inline bool sched_tag_memory_add(const void *addr)
 {
     struct sched_hint *h = __sched_hint_slot();
     uint64_t key;
 
     if (!h || !addr)
         return false;
-    if (!(h->memory_dense & (SCHED_MEMORY_READ_MOSTLY |
-                             SCHED_MEMORY_WRITE_HEAVY)))
+    if (!(h->memory_dense & (SCHED_HINT_MEMORY_READ_MOSTLY |
+                             SCHED_HINT_MEMORY_WRITE_HEAVY)))
         return false;
-    if (h->memory_dense & SCHED_MEMORY_GLOBAL)
+    if (h->memory_dense & SCHED_HINT_MEMORY_GLOBAL)
         return false;
     key = __sched_tag_memory_page_key(addr);
     if (!key)
@@ -520,36 +519,36 @@ static inline bool sched_tag_add_memory(const void *addr)
     return true;
 }
 
-static inline bool sched_tag_add_memory_id(uint64_t id)
+static inline bool sched_tag_memory_add_id(uint64_t id)
 {
     struct sched_hint *h = __sched_hint_slot();
 
     if (!h || !id)
         return false;
-    if (!(h->memory_dense & (SCHED_MEMORY_READ_MOSTLY |
-                             SCHED_MEMORY_WRITE_HEAVY)))
+    if (!(h->memory_dense & (SCHED_HINT_MEMORY_READ_MOSTLY |
+                             SCHED_HINT_MEMORY_WRITE_HEAVY)))
         return false;
-    if (!(h->memory_dense & SCHED_MEMORY_GLOBAL))
+    if (!(h->memory_dense & SCHED_HINT_MEMORY_GLOBAL))
         return false;
     h->memory_magic ^= id;
     return true;
 }
 
-static inline bool sched_tag_clear_memory(void)
+static inline bool sched_tag_memory_clear(void)
 {
     struct sched_hint *h = __sched_hint_slot();
     bool had_data;
 
     if (!h)
         return false;
-    had_data = h->memory_dense != SCHED_MEMORY_NONE ||
+    had_data = h->memory_dense != SCHED_HINT_MEMORY_NONE ||
                h->memory_magic != 0;
-    h->memory_dense = SCHED_MEMORY_NONE;
+    h->memory_dense = SCHED_HINT_MEMORY_NONE;
     h->memory_magic = 0;
     return had_data;
 }
 
-static inline void sched_tag_leave_memory(struct sched_tag_memory *t)
+static inline void sched_tag_memory_end(struct sched_tag_memory *t)
 {
     struct sched_hint *h;
 
@@ -565,43 +564,48 @@ static inline void sched_tag_leave_memory(struct sched_tag_memory *t)
 }
 
 /* ------------------------------------------------------------------------- */
-/* dep: current producer/consumer handoff object + role, overwrite + restore */
+/* handoff: synchronous handoff object, begin/end                            */
 /*                                                                           */
-/* The handoff object can be a pipe, queue, socket, channel, ring buffer, or  */
-/* any other shared object that moves work/data from producers to consumers. */
-/* The scheduler only sees (dep_magic, dep_role); the type is irrelevant.    */
+/* The object can be a pipe, queue, socket, channel, ring buffer, futex,     */
+/* eventfd, or any other object through which work/control is passed to a    */
+/* peer. Both sides use the same magic. The scheduler sees only              */
+/* (handoff, handoff_magic); the type is irrelevant.                         */
 /* ------------------------------------------------------------------------- */
 
-static inline struct sched_tag_dep
-__sched_tag_enter_dep_key(uint64_t key, uint8_t role, uint8_t flags)
+static inline struct sched_tag_handoff
+__sched_tag_handoff_begin_key(uint64_t key, uint8_t flags)
 {
-    struct sched_tag_dep t = {0};
+    struct sched_tag_handoff t = {0};
     struct sched_hint *h = __sched_hint_slot();
 
     if (!h)
         return t;
-    t.magic = h->dep_magic;
-    t.role = h->dep_role;
+    t.magic = h->handoff_magic;
+    t.state = h->handoff;
 
-    role &= SCHED_DEP_BOTH;
-    h->dep_role = role ? (role | flags) : SCHED_DEP_NONE;
-    h->dep_magic = role ? key : 0;
+    /*
+     * Write the key before ACTIVE so a sampling reader is less likely to see
+     * ACTIVE paired with the previous object's key. Best-effort: the reader
+     * is a hint consumer, not a synchronization point.
+     */
+    h->handoff_magic = key;
+    h->handoff = (uint8_t)(SCHED_HINT_HANDOFF_ACTIVE | flags);
     return t;
 }
 
-static inline struct sched_tag_dep
-sched_tag_enter_dep(const void *handoff, uint8_t role)
+static inline struct sched_tag_handoff
+sched_tag_handoff_begin(const void *handoff)
 {
-    return __sched_tag_enter_dep_key(sched_tag_key_ptr(handoff), role, 0);
+    return __sched_tag_handoff_begin_key(sched_tag_key_ptr(handoff), 0);
 }
 
-static inline struct sched_tag_dep
-sched_tag_enter_dep_id(uint64_t id, uint8_t role)
+static inline struct sched_tag_handoff
+sched_tag_handoff_begin_id(uint64_t id)
 {
-    return __sched_tag_enter_dep_key(id, role, SCHED_DEP_GLOBAL);
+    return __sched_tag_handoff_begin_key(id, SCHED_HINT_HANDOFF_GLOBAL);
 }
 
-static inline void sched_tag_leave_dep(struct sched_tag_dep *t)
+static inline void sched_tag_handoff_end(struct sched_tag_handoff *t)
 {
     struct sched_hint *h;
 
@@ -610,10 +614,14 @@ static inline void sched_tag_leave_dep(struct sched_tag_dep *t)
     h = __sched_hint_slot();
     if (!h)
         return;
-    h->dep_role = t->role;
-    h->dep_magic = t->magic;
+
+    /*
+     * Clear/restore the state before touching the key for the same reason.
+     */
+    h->handoff = t->state;
+    h->handoff_magic = t->magic;
     t->magic = 0;
-    t->role = 0;
+    t->state = 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -640,14 +648,14 @@ static inline uint8_t sched_tag_get(sched_tag_type_t type) {
         case MEMORY_DENSE:  return hint->memory_dense;
         case ATOMIC_DENSE:  return hint->atomic_dense;
         case UNSHARED:      return hint->unshared;
-        case DEP_ROLE:      return hint->dep_role;
+        case HANDOFF:       return hint->handoff;
     }
     return 0;
 }
 
 /*
  * Exact-key probe. Keys are compared for equality:
- *   unshared / dep : stored key equals the key of this object
+ *   unshared / handoff : stored key equals the key of this object
  *   atomic         : stored set hash equals the hash of a one-element set
  *                    containing this object
  *
@@ -663,7 +671,7 @@ static inline bool sched_tag_test_key(sched_tag_type_t type, uint64_t key) {
     switch (type) {
         case ATOMIC_DENSE: stored = hint->atomic_magic; break;
         case UNSHARED:     stored = hint->unshared_magic; break;
-        case DEP_ROLE:     stored = hint->dep_magic; break;
+        case HANDOFF:      stored = hint->handoff_magic; break;
         default:           return false;
     }
     return stored == key;
@@ -682,12 +690,13 @@ static inline bool sched_tag_test_magic_id(sched_tag_type_t type, uint64_t id) {
 /*                                                                            */
 /* sched_tag_set() is kept for source compatibility, but each tag keeps its    */
 /* own exact-key semantics:                                                    */
-/*   unshared / dep : overwrite the current exact key                         */
-/*   atomic         : set the exact one-element set hash (use add_atomic()    */
-/*                    for multi-variable sets, or enter_atomic(&var)/leave)  */
-/*   memory         : 3-arg pointer = local single page,                     */
-/*                    3-arg id      = local static identity                  */
-/*   global         : 3-arg integer id; enter_*_id() for scoped global     */
+/*   unshared / handoff : overwrite the current exact key                     */
+/*   atomic             : set the exact one-element set hash (use             */
+/*                        sched_tag_atomic_add() for multi-variable sets,     */
+/*                        or sched_tag_atomic_begin()/end())                  */
+/*   memory             : 3-arg pointer = local single page,                  */
+/*                        3-arg id      = local static identity               */
+/*   global             : 3-arg integer id; *_begin_id() for scoped global    */
 /*                                                                            */
 /* It returns true if the write was applied; false if the mechanism is        */
 /* unavailable or the type/key combination is invalid.                       */
@@ -700,15 +709,15 @@ __sched_tag_set_base_hint(sched_tag_type_t type, uint8_t value) {
         return NULL;
     switch (type) {
         case COMPUTE_DENSE: hint->compute_dense = value; break;
-        case MEMORY_DENSE:  hint->memory_dense  = value & (SCHED_MEMORY_READ_MOSTLY |
-                                                           SCHED_MEMORY_WRITE_HEAVY);
+        case MEMORY_DENSE:  hint->memory_dense  = value & (SCHED_HINT_MEMORY_READ_MOSTLY |
+                                                           SCHED_HINT_MEMORY_WRITE_HEAVY);
                             hint->memory_magic = 0; break;
-        case ATOMIC_DENSE:  hint->atomic_dense  = value & SCHED_ATOMIC_DENSE;
+        case ATOMIC_DENSE:  hint->atomic_dense  = value & SCHED_HINT_ATOMIC_DENSE;
                             hint->atomic_magic = 0; break;
-        case UNSHARED:      hint->unshared      = value & SCHED_UNSHARED_HELD;
+        case UNSHARED:      hint->unshared      = value & SCHED_HINT_UNSHARED_HELD;
                             hint->unshared_magic = 0; break;
-        case DEP_ROLE:      hint->dep_role      = value & SCHED_DEP_BOTH;
-                            hint->dep_magic = 0; break;
+        case HANDOFF:       hint->handoff      = value & SCHED_HINT_HANDOFF_ACTIVE;
+                             hint->handoff_magic = 0; break;
     }
     return hint;
 }
@@ -733,7 +742,7 @@ static inline bool __sched_tag_set_ptr(sched_tag_type_t type, uint8_t value, con
     switch (type) {
         case ATOMIC_DENSE: hint->atomic_magic = key; break;
         case UNSHARED:     hint->unshared_magic = key; break;
-        case DEP_ROLE:     hint->dep_magic = hint->dep_role ? key : 0; break;
+        case HANDOFF:     hint->handoff_magic = hint->handoff ? key : 0; break;
         case MEMORY_DENSE: hint->memory_magic = __sched_tag_memory_page_key(ptr); break;
         default: break;
     }
@@ -753,28 +762,28 @@ static inline bool __sched_tag_set_id(sched_tag_type_t type, uint8_t value, uint
         return true;
     switch (type) {
         case MEMORY_DENSE:
-            if (hint->memory_dense & (SCHED_MEMORY_READ_MOSTLY |
-                                      SCHED_MEMORY_WRITE_HEAVY)) {
-                hint->memory_dense |= SCHED_MEMORY_GLOBAL;
+            if (hint->memory_dense & (SCHED_HINT_MEMORY_READ_MOSTLY |
+                                      SCHED_HINT_MEMORY_WRITE_HEAVY)) {
+                hint->memory_dense |= SCHED_HINT_MEMORY_GLOBAL;
                 hint->memory_magic = id;
             }
             break;
         case ATOMIC_DENSE:
-            if (hint->atomic_dense & SCHED_ATOMIC_DENSE) {
-                hint->atomic_dense |= SCHED_ATOMIC_GLOBAL;
+            if (hint->atomic_dense & SCHED_HINT_ATOMIC_DENSE) {
+                hint->atomic_dense |= SCHED_HINT_ATOMIC_GLOBAL;
                 hint->atomic_magic = id;
             }
             break;
         case UNSHARED:
-            if (hint->unshared & SCHED_UNSHARED_HELD) {
-                hint->unshared |= SCHED_UNSHARED_GLOBAL;
+            if (hint->unshared & SCHED_HINT_UNSHARED_HELD) {
+                hint->unshared |= SCHED_HINT_UNSHARED_GLOBAL;
                 hint->unshared_magic = id;
             }
             break;
-        case DEP_ROLE:
-            if (hint->dep_role & SCHED_DEP_BOTH) {
-                hint->dep_role |= SCHED_DEP_GLOBAL;
-                hint->dep_magic = id;
+        case HANDOFF:
+            if (hint->handoff & SCHED_HINT_HANDOFF_ACTIVE) {
+                hint->handoff |= SCHED_HINT_HANDOFF_GLOBAL;
+                hint->handoff_magic = id;
             }
             break;
         default:

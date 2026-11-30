@@ -23,7 +23,7 @@
 
 | 标签           | state 值                                            | 附加信息（magic key）         | 写入方式                 | 调度器用途                                  |
 | -------------- | --------------------------------------------------- | ----------------------------- | ------------------------ | ------------------------------------------- |
-| `memory_dense` | `SCHED_MEMORY_READ_MOSTLY` / `WRITE_HEAVY` (+ `SCHED_MEMORY_GLOBAL`) | `memory_magic` | `enter_memory()` / `enter_memory_id()` | 共享热点靠近，写密集时避免跨 LLC |
+| `memory_dense` | `SCHED_MEMORY_READ_MOSTLY` / `WRITE_HEAVY` (+ `SCHED_MEMORY_GLOBAL`) | `memory_magic` | `enter_memory(page, state)` / `enter_memory_id(id, state)` | 共享热点靠近，写密集时避免跨 LLC |
 | `unshared`     | `SCHED_UNSHARED_HELD` / `NONE`                      | 当前唯一 lock 的 key          | 覆盖 + token 恢复        | 按 lock key 统计 waiter，决定是否扩展时间片 |
 | `atomic_dense` | `SCHED_ATOMIC_DENSE` / `NONE`                       | 原子变量集合的 exact set hash | XOR 累加 + clear/restore | 原子密集任务按集合 key 共置                 |
 | `dep_role`     | `SCHED_DEP_NONE` / `PRODUCER` / `CONSUMER` / `BOTH` | 当前交接对象的 key            | 覆盖 + token 恢复        | 生产者消费者模型的任务按交接对象 key 共置   |
@@ -41,7 +41,8 @@ magic 的具体编码由库负责，普通用法不需要自己构造；不同�
 
 - 集合必须**完全相同**才触发共置优化
 - 部分重叠（A: `{x}`，B: `{x,y}`）是不同集合 key，不做 overlap 匹配
-- 多变量集合用 `enter_atomic()` + `add_atomic()` + `leave_atomic()`
+- 多变量集合用 `enter_atomic(&first)` + `add_atomic(&rest...)` + `leave_atomic()`
+- `enter` 的 key 已经计入集合，同一个 key 不要再 `add`（会 XOR 抵消）；需要从空集合开始时传 `NULL` / `0`
 
 #### `dep_role`
 
@@ -56,8 +57,9 @@ magic 的具体编码由库负责，普通用法不需要自己构造；不同�
 - 只在 memory-dense 阶段设置；`SCHED_MEMORY_NONE` 表示当前不在该阶段。
 - `READ_MOSTLY`：写可以忽略，副本可以跨 LLC 分散，利用并行读。
 - `WRITE_HEAVY`：有实质性的写，优先同核 / SMT，其次同 LLC，避免跨 LLC 的 coherence 开销。
-- local：`enter_memory(state)` + `add_memory(&addr)`，库按 `addr >> 12` 做 exact set hash；重复 add 会 XOR 抵消，调用方要保证 dedup。
-- global：`enter_memory_id(state, gid)`，要求同一个 inode 的共享对象；global region 里 `add_memory()` 会被忽略。
+- local：`enter_memory(&page, state)` 以第一个热点页作为 seed，后续用 `add_memory(&addr)` 追加；库按 `addr >> 12` 做 exact set hash；同一个 page 不要重复 add，重复会 XOR 抵消。
+- global：`enter_memory_id(gid, state)`，要求同一个 inode 的共享对象；global region 里 `add_memory()` 返回 `false` 并被忽略，`add_memory_id()` 继续追加更多 id。
+- 传 `enter_memory(NULL, state)` 可以从空集合开始，之后再用 `add_memory()` 添加。
 - 有多个共享对象时，只提供当前阶段最主要、最能区分的那个。
 
 > Hints are sampled at scheduling hooks. A hint is only observed if it is active
@@ -73,6 +75,25 @@ make KERNEL_HEADERS=/path/to/kernel/usr/include
 ```
 
 产物：`libsched_tag.a`。
+
+## API 约定
+
+- 所有带 magic 的 `enter_*()` 都把 key 放在第一个参数，tag 自己的 state/role 放在 key 后面：
+  `enter_memory(&page, state)`、`enter_memory_id(gid, state)`、
+  `enter_unshared(&lock)`、`enter_atomic(&var)`、
+  `enter_dep(&handoff, role)`。
+- `_id` 变体用 64-bit 静态 key 替代指针；第一个参数仍然是 key。
+- 集合型标签（memory / atomic）的 `enter_*` key 是集合的第一个元素，后续用 `add_*` 追加；传 `NULL` / `0` 表示从空集合开始。
+- `add_*()` / `clear_*()` 返回 `bool`：`true` 表示确实改动了 tag payload；`false` 表示机制不可用、key 为空、标签未激活或 local/global scope 不匹配。它**不**表示调度器一定会采样到。
+- `sched_tag_set()` 也返回 `bool`：`true` 表示写入路径成功（机制可用）；`false` 表示机制不可用或 type/key 组合无效。它不比较“值是否真的变化”。
+
+### 从旧 API 迁移
+
+- `enter_memory(state)` + `add_memory(&page)` → `enter_memory(&page, state)`
+- `enter_memory_id(state, id)` → `enter_memory_id(id, state)`
+- `enter_atomic()` + `add_atomic(&var)` → `enter_atomic(&var)`；如果要先建空集合，用 `enter_atomic(NULL)` 再 `add_atomic()`
+- `add_atomic()` 不再自动激活 atomic 标签；必须先 `enter_atomic()` / `enter_atomic_id()`
+- `add_*()` / `clear_*()` 现在返回 `bool`
 
 ## 使用
 
@@ -96,21 +117,25 @@ void process_data(void) {
     sched_tag_leave_unshared(&ut);
 
     /* memory local：当前热点页 + 读写模式 */
-    mt = sched_tag_enter_memory(SCHED_MEMORY_WRITE_HEAVY);
-    sched_tag_add_memory(&local_hot);
+    mt = sched_tag_enter_memory(&local_hot, SCHED_MEMORY_WRITE_HEAVY);
     memory_dense_region();
     sched_tag_leave_memory(&mt);
 
     /* memory global：当前共享对象 */
-    mt = sched_tag_enter_memory_id(SCHED_MEMORY_WRITE_HEAVY, shm_id);
+    mt = sched_tag_enter_memory_id(shm_id, SCHED_MEMORY_WRITE_HEAVY);
     shared_memory_region();
     sched_tag_leave_memory(&mt);
 
-    /* atomic：当前原子变量集合 key */
-    at = sched_tag_enter_atomic();
-    sched_tag_add_atomic(&counter_a);
+    /* atomic：当前原子变量集合 key，enter 的 key 是集合第一个元素 */
+    at = sched_tag_enter_atomic(&counter_a);
     sched_tag_add_atomic(&counter_b);
     lock_free_region();
+    sched_tag_leave_atomic(&at);
+
+    /* 空集合：传 NULL / 0，再用 add 追加 */
+    at = sched_tag_enter_atomic(NULL);
+    sched_tag_add_atomic(&counter_a);
+    sched_tag_add_atomic(&counter_b);
     sched_tag_leave_atomic(&at);
 
     /* dep：当前 pipe + role */
@@ -139,11 +164,11 @@ void process_data(void) {
 cc -Iinclude -I/path/to/kernel/usr/include your.c libsched_tag.a -o your
 ```
 
-`unshared` / `atomic` / `dep` 都有 `_id` 变体，用于跨进程 global identity；local 使用地址/对象指针。
+所有带 magic 的标签（`memory` / `unshared` / `atomic` / `dep`）都有 `_id` 变体，用于跨进程 global identity；local 使用地址/对象指针。`_id` 的第一个参数是已经算好的 64-bit 静态 key；从裸整数 id 出发时用 `sched_tag_key_id(id)`，从 `(st_dev, st_ino)` 出发时用 `sched_tag_global_id(dev, ino)`。
 
 ## 兼容接口 `sched_tag_set()`
 
-`sched_tag_set()` 保留给旧代码和简单场景。它**不保存/恢复外层状态**，所以嵌套区域仍应使用 `enter_*` / `leave_*`。
+`sched_tag_set()` 保留给旧代码和简单场景。它**不保存/恢复外层状态**，所以嵌套区域仍应使用 `enter_*` / `leave_*`。它返回 `bool`：`true` 表示写入路径成功，`false` 表示机制不可用或 type/key 组合无效。
 
 ### 2 / 3 参数形式
 
@@ -200,8 +225,7 @@ sched_tag_set(ATOMIC_DENSE, SCHED_ATOMIC_NONE);
 多变量 atomic 集合不要连续调用三次 `sched_tag_set(..., &var)`，否则后一个会覆盖前一个；请使用：
 
 ```c
-struct sched_tag_atomic t = sched_tag_enter_atomic();
-sched_tag_add_atomic(&counter_a);
+struct sched_tag_atomic t = sched_tag_enter_atomic(&counter_a);
 sched_tag_add_atomic(&counter_b);
 /* ... */
 sched_tag_leave_atomic(&t);

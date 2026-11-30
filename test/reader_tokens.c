@@ -2,8 +2,9 @@
  * test/reader_tokens.c — Userspace-only unit test for the token API.
  *
  * The kernel slot is faked here, so this test runs on any host and checks the
- * pure C logic: nesting, exact keys, atomic set hashes, dep roles, and the
- * compatibility sched_tag_set() wrappers.
+ * pure C logic: nesting, exact keys, atomic/memory set hashes, dep roles,
+ * key-first enter signatures, add/clear results, and the compatibility
+ * sched_tag_set() wrappers.
  *
  * Build & run (no libsched_tag needed):
  *   cc -std=c11 -I include -I <kernel>/usr/include \
@@ -129,9 +130,9 @@ int main(void)
     /* --- atomic: exact set hash, order independent, restore --- */
     reset_slot();
     {
-        struct sched_tag_atomic t = sched_tag_enter_atomic();
-        sched_tag_add_atomic(&atomic_a);
-        sched_tag_add_atomic(&atomic_b);
+        struct sched_tag_atomic t = sched_tag_enter_atomic(&atomic_a);
+        check_u8("atomic add b applied", 1,
+                 sched_tag_add_atomic(&atomic_b));
         check_u8("atomic set state", SCHED_ATOMIC_DENSE,
                  fake_slot.atomic_dense);
         check_key("atomic set hash a^b", ka ^ kb, fake_slot.atomic_magic);
@@ -145,14 +146,34 @@ int main(void)
         check_key("atomic leave magic", 0, fake_slot.atomic_magic);
     }
 
+    /* --- atomic: empty seed, add without active tag, clear result --- */
+    reset_slot();
+    {
+        check_u8("atomic add without enter rejected", 0,
+                 sched_tag_add_atomic(&atomic_a));
+        check_key("atomic add without enter keeps magic", 0,
+                  fake_slot.atomic_magic);
+
+        struct sched_tag_atomic t = sched_tag_enter_atomic(NULL);
+        check_u8("atomic NULL seed active", SCHED_ATOMIC_DENSE,
+                 fake_slot.atomic_dense);
+        check_key("atomic NULL seed empty magic", 0, fake_slot.atomic_magic);
+        check_u8("atomic add after NULL seed applied", 1,
+                 sched_tag_add_atomic(&atomic_a));
+        check_key("atomic NULL seed + a", ka, fake_slot.atomic_magic);
+        check_u8("atomic clear reports data", 1, sched_tag_clear_atomic());
+        check_u8("atomic second clear reports nothing", 0,
+                 sched_tag_clear_atomic());
+        sched_tag_leave_atomic(&t);
+    }
+
     /* --- atomic: partial overlap is a different exact key --- */
     reset_slot();
     {
-        struct sched_tag_atomic t = sched_tag_enter_atomic();
-        sched_tag_add_atomic(&atomic_a);
+        struct sched_tag_atomic t = sched_tag_enter_atomic(&atomic_a);
         check_key("atomic {a} hash", ka, fake_slot.atomic_magic);
         check_u8("atomic {a} != {a,b}", 1, ka != (ka ^ kb));
-        sched_tag_clear_atomic();
+        check_u8("atomic clear reports data", 1, sched_tag_clear_atomic());
         check_u8("atomic clear state", SCHED_ATOMIC_NONE,
                  fake_slot.atomic_dense);
         check_key("atomic clear magic", 0, fake_slot.atomic_magic);
@@ -216,34 +237,36 @@ int main(void)
     /* --- memory_dense: local exact set + global identity --- */
     reset_slot();
     {
-        int local_a = 0, local_b = 0;
-        uint64_t ka = __sched_tag_memory_page_key(&local_a);
-        uint64_t kb = __sched_tag_memory_page_key(&local_b);
+        char local_a[4096] __attribute__((aligned(4096)));
+        char local_b[4096] __attribute__((aligned(4096)));
+        uint64_t ka = __sched_tag_memory_page_key(local_a);
+        uint64_t kb = __sched_tag_memory_page_key(local_b);
 
         struct sched_tag_memory outer =
-            sched_tag_enter_memory(SCHED_MEMORY_READ_MOSTLY);
+            sched_tag_enter_memory(local_a, SCHED_MEMORY_READ_MOSTLY);
         check_u8("memory outer state", SCHED_MEMORY_READ_MOSTLY,
                  fake_slot.memory_dense);
-        check_key("memory outer empty magic", 0, fake_slot.memory_magic);
+        check_key("memory outer seed magic", ka, fake_slot.memory_magic);
 
-        sched_tag_add_memory(&local_a);
-        check_key("memory outer local a", ka, fake_slot.memory_magic);
-        sched_tag_add_memory(&local_b);
+        check_u8("memory add b applied", 1,
+                 sched_tag_add_memory(local_b));
         check_key("memory outer local a^b", ka ^ kb, fake_slot.memory_magic);
 
         struct sched_tag_memory inner =
-            sched_tag_enter_memory_id(SCHED_MEMORY_WRITE_HEAVY,
-                                          0x1111222233334444ULL);
+            sched_tag_enter_memory_id(0x1111222233334444ULL,
+                                      SCHED_MEMORY_WRITE_HEAVY);
         check_u8("memory inner state",
                  SCHED_MEMORY_WRITE_HEAVY | SCHED_MEMORY_GLOBAL,
                  fake_slot.memory_dense);
         check_key("memory inner global", 0x1111222233334444ULL,
                   fake_slot.memory_magic);
-        sched_tag_add_memory_id(0x2222333344445555ULL);
+        check_u8("memory add global id applied", 1,
+                 sched_tag_add_memory_id(0x2222333344445555ULL));
         check_key("memory inner global xor",
                   0x1111222233334444ULL ^ 0x2222333344445555ULL,
                   fake_slot.memory_magic);
-        sched_tag_add_memory(&local_a);
+        check_u8("memory global rejects local add", 0,
+                 sched_tag_add_memory(local_a));
         check_key("memory global rejects local add",
                   0x1111222233334444ULL ^ 0x2222333344445555ULL,
                   fake_slot.memory_magic);
@@ -258,6 +281,34 @@ int main(void)
         check_u8("memory outer leave state", SCHED_MEMORY_NONE,
                  fake_slot.memory_dense);
         check_key("memory outer leave magic", 0, fake_slot.memory_magic);
+    }
+
+    /* --- memory_dense: empty seed, add without active tag, clear result --- */
+    reset_slot();
+    {
+        int local_a = 0;
+        uint64_t ka = __sched_tag_memory_page_key(&local_a);
+
+        check_u8("memory add without enter rejected", 0,
+                 sched_tag_add_memory(&local_a));
+        check_key("memory add without enter keeps magic", 0,
+                  fake_slot.memory_magic);
+
+        struct sched_tag_memory t =
+            sched_tag_enter_memory(NULL, SCHED_MEMORY_WRITE_HEAVY);
+        check_u8("memory NULL seed state", SCHED_MEMORY_WRITE_HEAVY,
+                 fake_slot.memory_dense);
+        check_key("memory NULL seed empty magic", 0, fake_slot.memory_magic);
+        check_u8("memory add after NULL seed applied", 1,
+                 sched_tag_add_memory(&local_a));
+        check_key("memory NULL seed + a", ka, fake_slot.memory_magic);
+        check_u8("memory clear reports data", 1, sched_tag_clear_memory());
+        check_u8("memory clear state", SCHED_MEMORY_NONE,
+                 fake_slot.memory_dense);
+        check_key("memory clear magic", 0, fake_slot.memory_magic);
+        check_u8("memory second clear reports nothing", 0,
+                 sched_tag_clear_memory());
+        sched_tag_leave_memory(&t);
     }
 
     reset_slot();
@@ -299,10 +350,12 @@ int main(void)
                  SCHED_ATOMIC_DENSE | SCHED_ATOMIC_GLOBAL,
                  fake_slot.atomic_dense);
         check_key("atomic global magic", gid, fake_slot.atomic_magic);
-        sched_tag_add_atomic_id(0x1111222233334444ULL);
+        check_u8("atomic global add applied", 1,
+                 sched_tag_add_atomic_id(0x1111222233334444ULL));
         check_key("atomic global xor",
                   gid ^ 0x1111222233334444ULL, fake_slot.atomic_magic);
-        sched_tag_add_atomic(&atomic_a);
+        check_u8("atomic global rejects local add", 0,
+                 sched_tag_add_atomic(&atomic_a));
         check_key("atomic global rejects local add",
                   gid ^ 0x1111222233334444ULL, fake_slot.atomic_magic);
         sched_tag_leave_atomic(&a);
@@ -328,7 +381,8 @@ int main(void)
     {
         uint64_t gid = 0xABCDEF0123456789ULL;
 
-        sched_tag_set(ATOMIC_DENSE, SCHED_ATOMIC_DENSE, gid);
+        check_u8("set id atomic applied", 1,
+                 sched_tag_set(ATOMIC_DENSE, SCHED_ATOMIC_DENSE, gid));
         check_u8("set id atomic state",
                  SCHED_ATOMIC_DENSE | SCHED_ATOMIC_GLOBAL,
                  fake_slot.atomic_dense);

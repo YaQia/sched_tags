@@ -8,9 +8,11 @@
 - 覆盖：
   - unshared 嵌套 save/restore
   - compute mask 嵌套 save/restore
-  - memory local set hash / global entry / save/restore
+  - memory local seed + add set hash / global entry / save/restore
   - atomic / unshared / dep global entry 与 local add 拒绝
   - atomic exact set hash、部分重叠差异、clear/restore
+  - `NULL` / `0` 空集合 seed，以及未 enter 时 add 返回 `false`
+  - `add_*()` / `clear_*()` / `sched_tag_set()` 的 `bool` 返回值
   - dep PRODUCER / CONSUMER / BOTH / 静态 id
   - 兼容 `sched_tag_set()`
 

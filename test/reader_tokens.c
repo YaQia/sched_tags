@@ -1,13 +1,11 @@
 /*
- * test/reader_tokens.c — Userspace-only unit test for the token API.
+ * test/reader_tokens.c — Userspace-only unit test for the tag API.
  *
  * The kernel slot is faked here, so this test runs on any host and checks the
- * pure C logic: nesting, exact keys, atomic/memory set hashes, handoff,
- * key-first begin signatures, add/clear results, and the compatibility
- * sched_tag_set() wrappers.
+ * pure C logic: setters, adders, clearers, readers, and scope nesting.
  *
  * Build & run (no libsched_tag needed):
- *   cc -std=c11 -I include -I <kernel>/usr/include \
+ *   cc -std=c11 -I include -I <kernel>/include/uapi \
  *      test/reader_tokens.c -o /tmp/test_tokens
  *   /tmp/test_tokens
  */
@@ -66,387 +64,262 @@ int main(void)
     uint64_t kb = sched_tag_key_ptr(&atomic_b);
     uint64_t q1 = sched_tag_key_ptr(&handoff_q1);
     uint64_t q2 = sched_tag_key_ptr(&handoff_q2);
+    uint64_t gid = 0x1234567890ABCDEFULL;
+    uint64_t gid2 = 0x1111222233334444ULL;
+    char page_a[4096] __attribute__((aligned(4096)));
+    char page_b[4096] __attribute__((aligned(4096)));
+    uint64_t pa = __sched_tag_memory_page_key(page_a);
+    uint64_t pb = __sched_tag_memory_page_key(page_b);
 
     __sched_hint_ptr = &fake_slot;
 
-    printf("=== token API unit test ===\n");
+    printf("=== tag API unit test ===\n");
 
-    /* --- unshared: overwrite + nested restore --- */
+    /* --- compute_dense: set / overwrite / clear --- */
+    reset_slot();
+    sched_tag_compute_set(SCHED_HINT_COMPUTE_INT);
+    check_u8("compute set", SCHED_HINT_COMPUTE_INT, fake_slot.compute_dense);
+    sched_tag_compute_set(SCHED_HINT_COMPUTE_INT | SCHED_HINT_COMPUTE_SIMD);
+    check_u8("compute overwrite",
+             SCHED_HINT_COMPUTE_INT | SCHED_HINT_COMPUTE_SIMD,
+             fake_slot.compute_dense);
+    sched_tag_compute_set(SCHED_HINT_COMPUTE_NONE);
+    check_u8("compute clear", SCHED_HINT_COMPUTE_NONE,
+             fake_slot.compute_dense);
+
+    /* --- unshared: set / overwrite / _id / clear --- */
+    reset_slot();
+    sched_tag_unshared_set(&lock_a);
+    check_u8("unshared set state", SCHED_HINT_UNSHARED_HELD,
+             fake_slot.unshared);
+    check_key("unshared set key", key_a, fake_slot.unshared_magic);
+    sched_tag_unshared_set(&lock_b);
+    check_key("unshared overwrite key", key_b, fake_slot.unshared_magic);
+    sched_tag_unshared_set_id(gid);
+    check_u8("unshared _id state",
+             SCHED_HINT_UNSHARED_HELD | SCHED_HINT_UNSHARED_GLOBAL,
+             fake_slot.unshared);
+    check_key("unshared _id key", gid, fake_slot.unshared_magic);
+    sched_tag_unshared_clear();
+    check_u8("unshared clear state", SCHED_HINT_UNSHARED_NONE,
+             fake_slot.unshared);
+    check_key("unshared clear key", 0, fake_slot.unshared_magic);
+
+    /* --- atomic: seed / add / exact-set probe / clear --- */
+    reset_slot();
+    sched_tag_atomic_set(&atomic_a);
+    check_u8("atomic set state", SCHED_HINT_ATOMIC_DENSE,
+             fake_slot.atomic_dense);
+    check_key("atomic set key", ka, fake_slot.atomic_magic);
+    check_u8("atomic add applied", 1, sched_tag_atomic_add(&atomic_b));
+    check_key("atomic add hash", ka ^ kb, fake_slot.atomic_magic);
+    check_u8("atomic exact probe", 1,
+             sched_tag_test_key(ATOMIC_DENSE, ka ^ kb));
+    check_u8("atomic single probe is false", 0,
+             sched_tag_test_magic(ATOMIC_DENSE, &atomic_a));
+    check_u8("atomic clear reports data", 1, sched_tag_atomic_clear());
+    check_u8("atomic clear state", SCHED_HINT_ATOMIC_NONE,
+             fake_slot.atomic_dense);
+    check_key("atomic clear key", 0, fake_slot.atomic_magic);
+    check_u8("atomic second clear reports nothing", 0,
+             sched_tag_atomic_clear());
+
+    reset_slot();
+    check_u8("atomic add without set rejected", 0,
+             sched_tag_atomic_add(&atomic_a));
+    sched_tag_atomic_set(NULL);
+    check_u8("atomic NULL seed state", SCHED_HINT_ATOMIC_DENSE,
+             fake_slot.atomic_dense);
+    check_key("atomic NULL seed key", 0, fake_slot.atomic_magic);
+    check_u8("atomic NULL seed add", 1, sched_tag_atomic_add(&atomic_a));
+    check_key("atomic NULL seed hash", ka, fake_slot.atomic_magic);
+
+    reset_slot();
+    sched_tag_atomic_set_id(gid);
+    check_u8("atomic _id state",
+             SCHED_HINT_ATOMIC_DENSE | SCHED_HINT_ATOMIC_GLOBAL,
+             fake_slot.atomic_dense);
+    check_key("atomic _id key", gid, fake_slot.atomic_magic);
+    check_u8("atomic _id add", 1, sched_tag_atomic_add_id(gid2));
+    check_key("atomic _id hash", gid ^ gid2, fake_slot.atomic_magic);
+    check_u8("atomic global rejects local add", 0,
+             sched_tag_atomic_add(&atomic_a));
+    check_key("atomic global rejects local add key", gid ^ gid2,
+              fake_slot.atomic_magic);
+
+    /* --- memory: seed / add / mode / global / clear --- */
+    reset_slot();
+    sched_tag_memory_set(page_a, SCHED_HINT_MEMORY_READ_MOSTLY);
+    check_u8("memory set state", SCHED_HINT_MEMORY_READ_MOSTLY,
+             fake_slot.memory_dense);
+    check_key("memory set seed", pa, fake_slot.memory_magic);
+    check_u8("memory add applied", 1, sched_tag_memory_add(page_b));
+    check_key("memory add hash", pa ^ pb, fake_slot.memory_magic);
+    check_u8("memory clear reports data", 1, sched_tag_memory_clear());
+    check_u8("memory clear state", SCHED_HINT_MEMORY_NONE,
+             fake_slot.memory_dense);
+    check_key("memory clear key", 0, fake_slot.memory_magic);
+
+    reset_slot();
+    check_u8("memory add without set rejected", 0,
+             sched_tag_memory_add(page_a));
+    sched_tag_memory_set(NULL, SCHED_HINT_MEMORY_WRITE_HEAVY);
+    check_u8("memory NULL seed state", SCHED_HINT_MEMORY_WRITE_HEAVY,
+             fake_slot.memory_dense);
+    check_key("memory NULL seed key", 0, fake_slot.memory_magic);
+    check_u8("memory NULL seed add", 1, sched_tag_memory_add(page_a));
+    check_key("memory NULL seed hash", pa, fake_slot.memory_magic);
+
+    reset_slot();
+    sched_tag_memory_set_id(gid, SCHED_HINT_MEMORY_WRITE_HEAVY);
+    check_u8("memory _id state",
+             SCHED_HINT_MEMORY_WRITE_HEAVY | SCHED_HINT_MEMORY_GLOBAL,
+             fake_slot.memory_dense);
+    check_key("memory _id key", gid, fake_slot.memory_magic);
+    check_u8("memory _id add", 1, sched_tag_memory_add_id(gid2));
+    check_key("memory _id hash", gid ^ gid2, fake_slot.memory_magic);
+    check_u8("memory global rejects local add", 0,
+             sched_tag_memory_add(page_a));
+    check_key("memory global rejects local add key", gid ^ gid2,
+              fake_slot.memory_magic);
+
+    reset_slot();
+    sched_tag_memory_set(page_a, SCHED_HINT_MEMORY_NONE);
+    check_u8("memory mode 0 clears", SCHED_HINT_MEMORY_NONE,
+             fake_slot.memory_dense);
+    check_key("memory mode 0 clears key", 0, fake_slot.memory_magic);
+
+    /* --- handoff: set / overwrite / _id / NULL / clear --- */
+    reset_slot();
+    sched_tag_handoff_set(&handoff_q1);
+    check_u8("handoff set state", SCHED_HINT_HANDOFF_ACTIVE,
+             fake_slot.handoff);
+    check_key("handoff set key", q1, fake_slot.handoff_magic);
+    sched_tag_handoff_set(&handoff_q2);
+    check_key("handoff overwrite key", q2, fake_slot.handoff_magic);
+    sched_tag_handoff_set_id(gid);
+    check_u8("handoff _id state",
+             SCHED_HINT_HANDOFF_ACTIVE | SCHED_HINT_HANDOFF_GLOBAL,
+             fake_slot.handoff);
+    check_key("handoff _id key", gid, fake_slot.handoff_magic);
+    sched_tag_handoff_set(NULL);
+    check_u8("handoff NULL state", SCHED_HINT_HANDOFF_ACTIVE,
+             fake_slot.handoff);
+    check_key("handoff NULL key", 0, fake_slot.handoff_magic);
+    sched_tag_handoff_clear();
+    check_u8("handoff clear state", SCHED_HINT_HANDOFF_NONE,
+             fake_slot.handoff);
+    check_key("handoff clear key", 0, fake_slot.handoff_magic);
+
+    /* --- scope: begin does not set, end restores --- */
     reset_slot();
     {
-        struct sched_tag_unshared outer = sched_tag_unshared_begin(&lock_a);
-        check_u8("unshared outer state", SCHED_HINT_UNSHARED_HELD,
-                 fake_slot.unshared);
-        check_key("unshared outer key", key_a, fake_slot.unshared_magic);
+        struct sched_tag_scope outer = sched_tag_begin();
 
-        struct sched_tag_unshared inner = sched_tag_unshared_begin(&lock_b);
-        check_key("unshared inner key", key_b, fake_slot.unshared_magic);
+        check_u8("scope begin sets nothing", SCHED_HINT_HANDOFF_NONE,
+                 fake_slot.handoff);
 
-        sched_tag_unshared_end(&inner);
-        check_key("unshared inner leave restores outer", key_a,
-                  fake_slot.unshared_magic);
-
-        sched_tag_unshared_end(&outer);
-        check_u8("unshared outer leave state", SCHED_HINT_UNSHARED_NONE,
-                 fake_slot.unshared);
-        check_key("unshared outer leave key", 0, fake_slot.unshared_magic);
-    }
-
-    /* --- unshared: static id variant --- */
-    reset_slot();
-    {
-        struct sched_tag_unshared t = sched_tag_unshared_begin_id(0xDEADBEEFULL);
-        check_u8("unshared _id state",
-                 SCHED_HINT_UNSHARED_HELD | SCHED_HINT_UNSHARED_GLOBAL,
-                 fake_slot.unshared);
-        check_key("unshared _id key", 0xDEADBEEFULL,
-                  fake_slot.unshared_magic);
-        sched_tag_unshared_end(&t);
-    }
-
-    /* --- compute: overwrite + nested restore --- */
-    reset_slot();
-    {
-        struct sched_tag_compute outer =
-            sched_tag_compute_begin(SCHED_HINT_COMPUTE_INT);
-        check_u8("compute outer state", SCHED_HINT_COMPUTE_INT,
+        sched_tag_compute_set(SCHED_HINT_COMPUTE_INT);
+        sched_tag_handoff_set(&handoff_q1);
+        check_u8("scope set compute", SCHED_HINT_COMPUTE_INT,
                  fake_slot.compute_dense);
+        check_key("scope set handoff", q1, fake_slot.handoff_magic);
 
-        struct sched_tag_compute inner =
-            sched_tag_compute_begin(SCHED_HINT_COMPUTE_INT | SCHED_HINT_COMPUTE_SIMD);
-        check_u8("compute inner state",
-                 SCHED_HINT_COMPUTE_INT | SCHED_HINT_COMPUTE_SIMD,
+        struct sched_tag_scope inner = sched_tag_begin();
+        sched_tag_compute_set(SCHED_HINT_COMPUTE_SIMD);
+        sched_tag_handoff_set(&handoff_q2);
+        sched_tag_memory_set(page_a, SCHED_HINT_MEMORY_WRITE_HEAVY);
+        check_u8("scope inner compute", SCHED_HINT_COMPUTE_SIMD,
                  fake_slot.compute_dense);
+        check_key("scope inner handoff", q2, fake_slot.handoff_magic);
+        check_u8("scope inner memory", SCHED_HINT_MEMORY_WRITE_HEAVY,
+                 fake_slot.memory_dense);
 
-        sched_tag_compute_end(&inner);
-        check_u8("compute leave restores outer", SCHED_HINT_COMPUTE_INT,
+        sched_tag_end(&inner);
+        check_u8("scope inner end compute", SCHED_HINT_COMPUTE_INT,
                  fake_slot.compute_dense);
-
-        sched_tag_compute_end(&outer);
-        check_u8("compute outer leave state", SCHED_HINT_COMPUTE_NONE,
-                 fake_slot.compute_dense);
-    }
-
-    /* --- atomic: exact set hash, order independent, restore --- */
-    reset_slot();
-    {
-        struct sched_tag_atomic t = sched_tag_atomic_begin(&atomic_a);
-        check_u8("atomic add b applied", 1,
-                 sched_tag_atomic_add(&atomic_b));
-        check_u8("atomic set state", SCHED_HINT_ATOMIC_DENSE,
-                 fake_slot.atomic_dense);
-        check_key("atomic set hash a^b", ka ^ kb, fake_slot.atomic_magic);
-        check_u8("atomic exact set probe", 1,
-                 sched_tag_test_key(ATOMIC_DENSE, ka ^ kb));
-        check_u8("atomic single-member probe is false", 0,
-                 sched_tag_test_magic(ATOMIC_DENSE, &atomic_a));
-        sched_tag_atomic_end(&t);
-        check_u8("atomic leave state", SCHED_HINT_ATOMIC_NONE,
-                 fake_slot.atomic_dense);
-        check_key("atomic leave magic", 0, fake_slot.atomic_magic);
-    }
-
-    /* --- atomic: empty seed, add without active tag, clear result --- */
-    reset_slot();
-    {
-        check_u8("atomic add without enter rejected", 0,
-                 sched_tag_atomic_add(&atomic_a));
-        check_key("atomic add without enter keeps magic", 0,
-                  fake_slot.atomic_magic);
-
-        struct sched_tag_atomic t = sched_tag_atomic_begin(NULL);
-        check_u8("atomic NULL seed active", SCHED_HINT_ATOMIC_DENSE,
-                 fake_slot.atomic_dense);
-        check_key("atomic NULL seed empty magic", 0, fake_slot.atomic_magic);
-        check_u8("atomic add after NULL seed applied", 1,
-                 sched_tag_atomic_add(&atomic_a));
-        check_key("atomic NULL seed + a", ka, fake_slot.atomic_magic);
-        check_u8("atomic clear reports data", 1, sched_tag_atomic_clear());
-        check_u8("atomic second clear reports nothing", 0,
-                 sched_tag_atomic_clear());
-        sched_tag_atomic_end(&t);
-    }
-
-    /* --- atomic: partial overlap is a different exact key --- */
-    reset_slot();
-    {
-        struct sched_tag_atomic t = sched_tag_atomic_begin(&atomic_a);
-        check_key("atomic {a} hash", ka, fake_slot.atomic_magic);
-        check_u8("atomic {a} != {a,b}", 1, ka != (ka ^ kb));
-        check_u8("atomic clear reports data", 1, sched_tag_atomic_clear());
-        check_u8("atomic clear state", SCHED_HINT_ATOMIC_NONE,
-                 fake_slot.atomic_dense);
-        check_key("atomic clear magic", 0, fake_slot.atomic_magic);
-        sched_tag_atomic_end(&t);
-    }
-
-    /* --- handoff: synchronous handoff object, begin/end --- */
-    reset_slot();
-    {
-        struct sched_tag_handoff h = sched_tag_handoff_begin(&handoff_q1);
-        check_u8("handoff state", SCHED_HINT_HANDOFF_ACTIVE,
+        check_u8("scope inner end handoff", SCHED_HINT_HANDOFF_ACTIVE,
                  fake_slot.handoff);
-        check_key("handoff magic", q1, fake_slot.handoff_magic);
-
-        sched_tag_handoff_end(&h);
-        check_u8("handoff end state", SCHED_HINT_HANDOFF_NONE,
-                 fake_slot.handoff);
-        check_key("handoff end magic", 0, fake_slot.handoff_magic);
-    }
-
-    reset_slot();
-    {
-        struct sched_tag_handoff outer = sched_tag_handoff_begin(&handoff_q1);
-        struct sched_tag_handoff inner = sched_tag_handoff_begin(&handoff_q2);
-
-        check_u8("handoff inner state", SCHED_HINT_HANDOFF_ACTIVE,
-                 fake_slot.handoff);
-        check_key("handoff inner magic", q2, fake_slot.handoff_magic);
-
-        sched_tag_handoff_end(&inner);
-        check_u8("handoff restore state", SCHED_HINT_HANDOFF_ACTIVE,
-                 fake_slot.handoff);
-        check_key("handoff restore magic", q1, fake_slot.handoff_magic);
-
-        sched_tag_handoff_end(&outer);
-        check_u8("handoff outer end state", SCHED_HINT_HANDOFF_NONE,
-                 fake_slot.handoff);
-        check_key("handoff outer end magic", 0, fake_slot.handoff_magic);
-    }
-
-    reset_slot();
-    {
-        struct sched_tag_handoff t = sched_tag_handoff_begin_id(0xCAFEBABEULL);
-        check_u8("handoff _id state",
-                 SCHED_HINT_HANDOFF_ACTIVE | SCHED_HINT_HANDOFF_GLOBAL,
-                 fake_slot.handoff);
-        check_key("handoff _id magic", 0xCAFEBABEULL,
+        check_key("scope inner end handoff key", q1,
                   fake_slot.handoff_magic);
-        sched_tag_handoff_end(&t);
-    }
-
-    reset_slot();
-    {
-        struct sched_tag_handoff t = sched_tag_handoff_begin(NULL);
-        check_u8("handoff NULL state", SCHED_HINT_HANDOFF_ACTIVE,
-                 fake_slot.handoff);
-        check_key("handoff NULL magic", 0, fake_slot.handoff_magic);
-        sched_tag_handoff_end(&t);
-    }
-
-    /* --- memory_dense: local exact set + global identity --- */
-    reset_slot();
-    {
-        char local_a[4096] __attribute__((aligned(4096)));
-        char local_b[4096] __attribute__((aligned(4096)));
-        uint64_t ka = __sched_tag_memory_page_key(local_a);
-        uint64_t kb = __sched_tag_memory_page_key(local_b);
-
-        struct sched_tag_memory outer =
-            sched_tag_memory_begin(local_a, SCHED_HINT_MEMORY_READ_MOSTLY);
-        check_u8("memory outer state", SCHED_HINT_MEMORY_READ_MOSTLY,
+        check_u8("scope inner end memory", SCHED_HINT_MEMORY_NONE,
                  fake_slot.memory_dense);
-        check_key("memory outer seed magic", ka, fake_slot.memory_magic);
+        check_key("scope inner end memory key", 0, fake_slot.memory_magic);
 
-        check_u8("memory add b applied", 1,
-                 sched_tag_memory_add(local_b));
-        check_key("memory outer local a^b", ka ^ kb, fake_slot.memory_magic);
-
-        struct sched_tag_memory inner =
-            sched_tag_memory_begin_id(0x1111222233334444ULL,
-                                      SCHED_HINT_MEMORY_WRITE_HEAVY);
-        check_u8("memory inner state",
-                 SCHED_HINT_MEMORY_WRITE_HEAVY | SCHED_HINT_MEMORY_GLOBAL,
-                 fake_slot.memory_dense);
-        check_key("memory inner global", 0x1111222233334444ULL,
-                  fake_slot.memory_magic);
-        check_u8("memory add global id applied", 1,
-                 sched_tag_memory_add_id(0x2222333344445555ULL));
-        check_key("memory inner global xor",
-                  0x1111222233334444ULL ^ 0x2222333344445555ULL,
-                  fake_slot.memory_magic);
-        check_u8("memory global rejects local add", 0,
-                 sched_tag_memory_add(local_a));
-        check_key("memory global rejects local add",
-                  0x1111222233334444ULL ^ 0x2222333344445555ULL,
-                  fake_slot.memory_magic);
-
-        sched_tag_memory_end(&inner);
-        check_u8("memory leave restores state", SCHED_HINT_MEMORY_READ_MOSTLY,
-                 fake_slot.memory_dense);
-        check_key("memory leave restores magic", ka ^ kb,
-                  fake_slot.memory_magic);
-
-        sched_tag_memory_end(&outer);
-        check_u8("memory outer leave state", SCHED_HINT_MEMORY_NONE,
-                 fake_slot.memory_dense);
-        check_key("memory outer leave magic", 0, fake_slot.memory_magic);
-    }
-
-    /* --- memory_dense: empty seed, add without active tag, clear result --- */
-    reset_slot();
-    {
-        int local_a = 0;
-        uint64_t ka = __sched_tag_memory_page_key(&local_a);
-
-        check_u8("memory add without enter rejected", 0,
-                 sched_tag_memory_add(&local_a));
-        check_key("memory add without enter keeps magic", 0,
-                  fake_slot.memory_magic);
-
-        struct sched_tag_memory t =
-            sched_tag_memory_begin(NULL, SCHED_HINT_MEMORY_WRITE_HEAVY);
-        check_u8("memory NULL seed state", SCHED_HINT_MEMORY_WRITE_HEAVY,
-                 fake_slot.memory_dense);
-        check_key("memory NULL seed empty magic", 0, fake_slot.memory_magic);
-        check_u8("memory add after NULL seed applied", 1,
-                 sched_tag_memory_add(&local_a));
-        check_key("memory NULL seed + a", ka, fake_slot.memory_magic);
-        check_u8("memory clear reports data", 1, sched_tag_memory_clear());
-        check_u8("memory clear state", SCHED_HINT_MEMORY_NONE,
-                 fake_slot.memory_dense);
-        check_key("memory clear magic", 0, fake_slot.memory_magic);
-        check_u8("memory second clear reports nothing", 0,
-                 sched_tag_memory_clear());
-        sched_tag_memory_end(&t);
-    }
-
-    reset_slot();
-    {
-        int local_a = 0;
-        uint64_t ka = __sched_tag_memory_page_key(&local_a);
-        uint64_t g0 = 0x5555666677778888ULL;
-
-        sched_tag_set(MEMORY_DENSE, SCHED_HINT_MEMORY_WRITE_HEAVY, &local_a);
-        check_u8("memory set local state", SCHED_HINT_MEMORY_WRITE_HEAVY,
-                 fake_slot.memory_dense);
-        check_key("memory set local magic", ka, fake_slot.memory_magic);
-
-        sched_tag_set(MEMORY_DENSE, SCHED_HINT_MEMORY_READ_MOSTLY, 0x1234ULL);
-        check_u8("memory set id state",
-                 SCHED_HINT_MEMORY_READ_MOSTLY | SCHED_HINT_MEMORY_GLOBAL,
-                 fake_slot.memory_dense);
-        check_key("memory set id magic", 0x1234ULL, fake_slot.memory_magic);
-
-        sched_tag_set(MEMORY_DENSE, SCHED_HINT_MEMORY_WRITE_HEAVY, g0);
-        check_u8("memory set global state",
-                 SCHED_HINT_MEMORY_WRITE_HEAVY | SCHED_HINT_MEMORY_GLOBAL,
-                 fake_slot.memory_dense);
-        check_key("memory set global magic", g0, fake_slot.memory_magic);
-
-        sched_tag_set(MEMORY_DENSE, SCHED_HINT_MEMORY_NONE);
-        check_u8("memory clear state", SCHED_HINT_MEMORY_NONE,
-                 fake_slot.memory_dense);
-        check_key("memory clear magic", 0, fake_slot.memory_magic);
-    }
-
-    /* --- global entry points: atomic / unshared / dep --- */
-    reset_slot();
-    {
-        uint64_t gid = 0x9999AAAABBBBCCCCULL;
-
-        struct sched_tag_atomic a = sched_tag_atomic_begin_id(gid);
-        check_u8("atomic global state",
-                 SCHED_HINT_ATOMIC_DENSE | SCHED_HINT_ATOMIC_GLOBAL,
-                 fake_slot.atomic_dense);
-        check_key("atomic global magic", gid, fake_slot.atomic_magic);
-        check_u8("atomic global add applied", 1,
-                 sched_tag_atomic_add_id(0x1111222233334444ULL));
-        check_key("atomic global xor",
-                  gid ^ 0x1111222233334444ULL, fake_slot.atomic_magic);
-        check_u8("atomic global rejects local add", 0,
-                 sched_tag_atomic_add(&atomic_a));
-        check_key("atomic global rejects local add",
-                  gid ^ 0x1111222233334444ULL, fake_slot.atomic_magic);
-        sched_tag_atomic_end(&a);
-
-        struct sched_tag_unshared u = sched_tag_unshared_begin_id(gid);
-        check_u8("unshared global state",
-                 SCHED_HINT_UNSHARED_HELD | SCHED_HINT_UNSHARED_GLOBAL,
-                 fake_slot.unshared);
-        check_key("unshared global magic", gid, fake_slot.unshared_magic);
-        sched_tag_unshared_end(&u);
-
-        struct sched_tag_handoff d = sched_tag_handoff_begin_id(gid);
-        check_u8("handoff global state",
-                 SCHED_HINT_HANDOFF_ACTIVE | SCHED_HINT_HANDOFF_GLOBAL,
-                 fake_slot.handoff);
-        check_key("handoff global magic", gid, fake_slot.handoff_magic);
-        sched_tag_handoff_end(&d);
-    }
-
-    /* --- sched_tag_set() for non-memory tags --- */
-    reset_slot();
-    {
-        uint64_t gid = 0xABCDEF0123456789ULL;
-
-        check_u8("set id atomic applied", 1,
-                 sched_tag_set(ATOMIC_DENSE, SCHED_HINT_ATOMIC_DENSE, gid));
-        check_u8("set id atomic state",
-                 SCHED_HINT_ATOMIC_DENSE | SCHED_HINT_ATOMIC_GLOBAL,
-                 fake_slot.atomic_dense);
-        check_key("set id atomic magic", gid, fake_slot.atomic_magic);
-
-        sched_tag_set(UNSHARED, SCHED_HINT_UNSHARED_HELD, gid);
-        check_u8("set id unshared state",
-                 SCHED_HINT_UNSHARED_HELD | SCHED_HINT_UNSHARED_GLOBAL,
-                 fake_slot.unshared);
-        check_key("set id unshared magic", gid,
-                  fake_slot.unshared_magic);
-
-        sched_tag_set(HANDOFF, SCHED_HINT_HANDOFF_ACTIVE, gid);
-        check_u8("set id handoff state",
-                 SCHED_HINT_HANDOFF_ACTIVE | SCHED_HINT_HANDOFF_GLOBAL,
-                 fake_slot.handoff);
-        check_key("set id handoff magic", gid, fake_slot.handoff_magic);
-    }
-
-    /* --- compatibility sched_tag_set() --- */
-    reset_slot();
-    {
-        sched_tag_set(UNSHARED, SCHED_HINT_UNSHARED_HELD, &lock_a);
-        check_u8("compat unshared state", SCHED_HINT_UNSHARED_HELD,
-                 fake_slot.unshared);
-        check_key("compat unshared key", key_a, fake_slot.unshared_magic);
-        sched_tag_set(UNSHARED, SCHED_HINT_UNSHARED_NONE);
-        check_u8("compat unshared clear state", SCHED_HINT_UNSHARED_NONE,
-                 fake_slot.unshared);
-        check_key("compat unshared clear key", 0, fake_slot.unshared_magic);
-    }
-
-    reset_slot();
-    {
-        sched_tag_set(COMPUTE_DENSE, SCHED_HINT_COMPUTE_INT);
-        check_u8("compat compute state", SCHED_HINT_COMPUTE_INT,
+        sched_tag_end(&outer);
+        check_u8("scope outer end compute", SCHED_HINT_COMPUTE_NONE,
                  fake_slot.compute_dense);
-        sched_tag_set(COMPUTE_DENSE, SCHED_HINT_COMPUTE_NONE);
-        check_u8("compat compute clear", SCHED_HINT_COMPUTE_NONE,
-                 fake_slot.compute_dense);
+        check_u8("scope outer end handoff", SCHED_HINT_HANDOFF_NONE,
+                 fake_slot.handoff);
+        check_key("scope outer end handoff key", 0,
+                  fake_slot.handoff_magic);
     }
 
+    /* --- scope: adders are restored too --- */
     reset_slot();
     {
-        sched_tag_set(ATOMIC_DENSE, SCHED_HINT_ATOMIC_DENSE, &atomic_a);
-        check_u8("compat atomic single state", SCHED_HINT_ATOMIC_DENSE,
-                 fake_slot.atomic_dense);
-        check_key("compat atomic single key", ka, fake_slot.atomic_magic);
-        sched_tag_set(ATOMIC_DENSE, SCHED_HINT_ATOMIC_NONE);
-        check_u8("compat atomic clear state", SCHED_HINT_ATOMIC_NONE,
-                 fake_slot.atomic_dense);
-        check_key("compat atomic clear key", 0, fake_slot.atomic_magic);
+        struct sched_tag_scope outer = sched_tag_begin();
+
+        sched_tag_atomic_set(&atomic_a);
+        sched_tag_memory_set(page_a, SCHED_HINT_MEMORY_WRITE_HEAVY);
+
+        struct sched_tag_scope inner = sched_tag_begin();
+        check_u8("scope add atomic", 1, sched_tag_atomic_add(&atomic_b));
+        check_u8("scope add memory", 1, sched_tag_memory_add(page_b));
+        check_key("scope add atomic hash", ka ^ kb, fake_slot.atomic_magic);
+        check_key("scope add memory hash", pa ^ pb, fake_slot.memory_magic);
+
+        sched_tag_end(&inner);
+        check_key("scope add atomic restored", ka, fake_slot.atomic_magic);
+        check_key("scope add memory restored", pa, fake_slot.memory_magic);
+
+        sched_tag_end(&outer);
     }
 
+    /* --- scope: a clear inside the scope is restored on end --- */
     reset_slot();
     {
-        sched_tag_set(HANDOFF, SCHED_HINT_HANDOFF_ACTIVE, &handoff_q1);
-        check_u8("compat handoff state", SCHED_HINT_HANDOFF_ACTIVE,
+        sched_tag_handoff_set(&handoff_q1);
+
+        struct sched_tag_scope s = sched_tag_begin();
+        sched_tag_handoff_clear();
+        check_u8("scope clear inside", SCHED_HINT_HANDOFF_NONE,
                  fake_slot.handoff);
-        check_key("compat handoff key", q1, fake_slot.handoff_magic);
-        sched_tag_set(HANDOFF, SCHED_HINT_HANDOFF_NONE);
-        check_u8("compat handoff clear state", SCHED_HINT_HANDOFF_NONE,
+        sched_tag_end(&s);
+        check_u8("scope clear restored state", SCHED_HINT_HANDOFF_ACTIVE,
                  fake_slot.handoff);
-        check_key("compat handoff clear key", 0, fake_slot.handoff_magic);
+        check_key("scope clear restored key", q1,
+                  fake_slot.handoff_magic);
     }
+
+    /* --- readers --- */
+    reset_slot();
+    sched_tag_handoff_set(&handoff_q1);
+    check_u8("get handoff", SCHED_HINT_HANDOFF_ACTIVE,
+             sched_tag_get(HANDOFF));
+    check_u8("test_magic handoff", 1,
+             sched_tag_test_magic(HANDOFF, &handoff_q1));
+    check_u8("test_magic_id handoff", 0,
+             sched_tag_test_magic_id(HANDOFF, gid));
+
+    /* --- clear_all --- */
+    reset_slot();
+    sched_tag_compute_set(SCHED_HINT_COMPUTE_INT);
+    sched_tag_memory_set(page_a, SCHED_HINT_MEMORY_READ_MOSTLY);
+    sched_tag_atomic_set(&atomic_a);
+    sched_tag_unshared_set(&lock_a);
+    sched_tag_handoff_set(&handoff_q1);
+    sched_tag_clear_all();
+    check_u8("clear_all compute", SCHED_HINT_COMPUTE_NONE,
+             fake_slot.compute_dense);
+    check_u8("clear_all memory", SCHED_HINT_MEMORY_NONE,
+             fake_slot.memory_dense);
+    check_u8("clear_all atomic", SCHED_HINT_ATOMIC_NONE,
+             fake_slot.atomic_dense);
+    check_u8("clear_all unshared", SCHED_HINT_UNSHARED_NONE,
+             fake_slot.unshared);
+    check_u8("clear_all handoff", SCHED_HINT_HANDOFF_NONE,
+             fake_slot.handoff);
 
     printf("\n=== %s (%d failure(s)) ===\n",
            failures == 0 ? "ALL PASSED" : "SOME FAILED", failures);

@@ -4,6 +4,7 @@ build/
 *.a
 libsched_tag.a
 test/reader_tokens
+test/bench_scope
 
 # Generated / IDE files
 compile_commands.json

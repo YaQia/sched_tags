@@ -24,8 +24,9 @@ endif
 LIB := libsched_tag.a
 OBJ := sched_tag.o
 TEST := test/reader_tokens
+BENCH := test/bench_scope
 
-.PHONY: all lib check test clean
+.PHONY: all lib check test bench clean
 
 all: lib
 
@@ -40,10 +41,16 @@ $(LIB): $(OBJ)
 $(TEST): test/reader_tokens.c include/sched_tag.h include/sched_hint.h
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $< $(LDFLAGS) -o $@
 
+$(BENCH): test/bench_scope.c include/sched_tag.h include/sched_hint.h
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $< $(LDFLAGS) -o $@
+
 check: $(TEST)
 	./$(TEST)
+
+bench: $(BENCH)
+	./$(BENCH)
 
 test: check
 
 clean:
-	rm -f $(OBJ) $(LIB) $(TEST)
+	rm -f $(OBJ) $(LIB) $(TEST) $(BENCH)

@@ -91,8 +91,8 @@ static inline __attribute__((always_inline)) void op_scope_3(void)
     struct sched_tag_scope s = sched_tag_begin();
 
     sched_tag_handoff_set(&handoff_obj);
-    sched_tag_memory_set(page, SCHED_HINT_MEMORY_WRITE_HEAVY);
-    sched_tag_unshared_set(&lock_obj);
+    sched_tag_memory_set(page, SCHED_TAG_MEMORY_WRITE_HEAVY);
+    sched_tag_unshared_set(&lock_obj, SCHED_TAG_UNSHARED_HELD);
     __asm__ __volatile__("" ::: "memory");
     sched_tag_end(&s);
 }
@@ -101,10 +101,10 @@ static inline __attribute__((always_inline)) void op_scope_5(void)
 {
     struct sched_tag_scope s = sched_tag_begin();
 
-    sched_tag_compute_set(SCHED_HINT_COMPUTE_INT);
-    sched_tag_memory_set(page, SCHED_HINT_MEMORY_WRITE_HEAVY);
+    sched_tag_compute_set(SCHED_TAG_COMPUTE_INT);
+    sched_tag_memory_set(page, SCHED_TAG_MEMORY_WRITE_HEAVY);
     sched_tag_atomic_set(&atomic_obj);
-    sched_tag_unshared_set(&lock_obj);
+    sched_tag_unshared_set(&lock_obj, SCHED_TAG_UNSHARED_HELD);
     sched_tag_handoff_set(&handoff_obj);
     __asm__ __volatile__("" ::: "memory");
     sched_tag_end(&s);
@@ -113,16 +113,16 @@ static inline __attribute__((always_inline)) void op_scope_5(void)
 static inline __attribute__((always_inline)) void op_set_3(void)
 {
     sched_tag_handoff_set(&handoff_obj);
-    sched_tag_memory_set(page, SCHED_HINT_MEMORY_WRITE_HEAVY);
-    sched_tag_unshared_set(&lock_obj);
+    sched_tag_memory_set(page, SCHED_TAG_MEMORY_WRITE_HEAVY);
+    sched_tag_unshared_set(&lock_obj, SCHED_TAG_UNSHARED_HELD);
 }
 
 static inline __attribute__((always_inline)) void op_set_5(void)
 {
-    sched_tag_compute_set(SCHED_HINT_COMPUTE_INT);
-    sched_tag_memory_set(page, SCHED_HINT_MEMORY_WRITE_HEAVY);
+    sched_tag_compute_set(SCHED_TAG_COMPUTE_INT);
+    sched_tag_memory_set(page, SCHED_TAG_MEMORY_WRITE_HEAVY);
     sched_tag_atomic_set(&atomic_obj);
-    sched_tag_unshared_set(&lock_obj);
+    sched_tag_unshared_set(&lock_obj, SCHED_TAG_UNSHARED_HELD);
     sched_tag_handoff_set(&handoff_obj);
 }
 

@@ -22,7 +22,7 @@
 |*   - A scope adds automatic restore for nested or multi-tag regions:       *|
 |*       struct sched_tag_scope s = sched_tag_begin();                       *|
 |*       sched_tag_handoff_set(&q);                                          *|
-|*       sched_tag_memory_set(buf, SCHED_HINT_MEMORY_WRITE_HEAVY);           *|
+|*       sched_tag_memory_set(buf, SCHED_TAG_MEMORY_WRITE_HEAVY);           *|
 |*       sched_tag_end(&s);                                                  *|
 |*   - Adders extend a set after its seed setter:                            *|
 |*       sched_tag_atomic_set(&a);                                           *|
@@ -64,12 +64,74 @@ typedef enum {
 } sched_tag_type_t;
 
 /*
+ * Userspace-facing state bits.  Values are aliases for the UAPI
+ * SCHED_HINT_* bits so the ABI stays defined in sched_hint.h while the
+ * public sched_tag API consistently uses SCHED_TAG_* names.
+ */
+enum {
+    SCHED_TAG_COMPUTE_NONE  = SCHED_HINT_COMPUTE_NONE,
+    SCHED_TAG_COMPUTE_INT   = SCHED_HINT_COMPUTE_INT,
+    SCHED_TAG_COMPUTE_FLOAT = SCHED_HINT_COMPUTE_FLOAT,
+    SCHED_TAG_COMPUTE_SIMD  = SCHED_HINT_COMPUTE_SIMD,
+    SCHED_TAG_COMPUTE_CTRL  = SCHED_HINT_COMPUTE_CTRL,
+
+    SCHED_TAG_MEMORY_NONE        = SCHED_HINT_MEMORY_NONE,
+    SCHED_TAG_MEMORY_READ_MOSTLY = SCHED_HINT_MEMORY_READ_MOSTLY,
+    SCHED_TAG_MEMORY_WRITE_HEAVY = SCHED_HINT_MEMORY_WRITE_HEAVY,
+    SCHED_TAG_MEMORY_GLOBAL      = SCHED_HINT_MEMORY_GLOBAL,
+
+    SCHED_TAG_ATOMIC_NONE   = SCHED_HINT_ATOMIC_NONE,
+    SCHED_TAG_ATOMIC_DENSE  = SCHED_HINT_ATOMIC_DENSE,
+    SCHED_TAG_ATOMIC_GLOBAL = SCHED_HINT_ATOMIC_GLOBAL,
+
+    SCHED_TAG_UNSHARED_NONE   = SCHED_HINT_UNSHARED_NONE,
+    SCHED_TAG_UNSHARED_HELD   = SCHED_HINT_UNSHARED_HELD,
+    SCHED_TAG_UNSHARED_WAIT   = SCHED_HINT_UNSHARED_WAIT,
+    SCHED_TAG_UNSHARED_GLOBAL = SCHED_HINT_UNSHARED_GLOBAL,
+
+    SCHED_TAG_HANDOFF_NONE   = SCHED_HINT_HANDOFF_NONE,
+    SCHED_TAG_HANDOFF_ACTIVE = SCHED_HINT_HANDOFF_ACTIVE,
+    SCHED_TAG_HANDOFF_GLOBAL = SCHED_HINT_HANDOFF_GLOBAL,
+};
+
+/*
+ * Typed tag masks.
+ *
+ * These are uint8_t aliases so they remain ABI-compatible with the slot
+ * payload and accept bitwise-OR expressions in both C and C++.  The valid
+ * bits for each mask are:
+ *
+ *   sched_tag_compute_mask_t:
+ *       SCHED_TAG_COMPUTE_INT | FLOAT | SIMD | CTRL
+ *   sched_tag_memory_mode_t:
+ *       exactly one of SCHED_TAG_MEMORY_READ_MOSTLY / WRITE_HEAVY
+ *       (GLOBAL is added internally by the _id setters)
+ *   sched_tag_unshared_role_t:
+ *       exactly one of SCHED_TAG_UNSHARED_HELD / WAIT
+ *       (GLOBAL is added internally by the _id setters)
+ *
+ * Passing 0 clears the tag; unknown bits and invalid combinations are
+ * rejected by the setters without touching the slot.
+ */
+typedef uint8_t sched_tag_compute_mask_t;
+typedef uint8_t sched_tag_memory_mode_t;
+typedef uint8_t sched_tag_unshared_role_t;
+
+#define SCHED_TAG_COMPUTE_MASK_ALL \
+    (SCHED_TAG_COMPUTE_INT | SCHED_TAG_COMPUTE_FLOAT | \
+     SCHED_TAG_COMPUTE_SIMD | SCHED_TAG_COMPUTE_CTRL)
+#define SCHED_TAG_MEMORY_MODE_ALL \
+    (SCHED_TAG_MEMORY_READ_MOSTLY | SCHED_TAG_MEMORY_WRITE_HEAVY)
+#define SCHED_TAG_UNSHARED_ROLE_ALL \
+    (SCHED_TAG_UNSHARED_HELD | SCHED_TAG_UNSHARED_WAIT)
+
+/*
  * Per-thread slot cache, defined once in the library (libsched_tag).
  * Shared by every translation unit, so all writers and readers hit the same
  * cell for the current thread.
  *
  * NULL                   — not yet registered (first use registers)
- * __SCHED_HINT_DISABLED  — registration failed; give up for this thread
+ * __SCHED_TAG_DISABLED  — registration failed; give up for this thread
  * otherwise              — this thread's live slot
  */
 extern __thread struct sched_hint *__sched_hint_ptr
@@ -77,7 +139,7 @@ extern __thread struct sched_hint *__sched_hint_ptr
 
 /* Cache value for "registration failed, stop trying". Real slots are 64-byte
  * aligned userspace addresses, so 1 can never be one. */
-#define __SCHED_HINT_DISABLED ((struct sched_hint *)1)
+#define __SCHED_TAG_DISABLED ((struct sched_hint *)1)
 
 /*
  * Register the calling thread and return its slot, or NULL on failure.
@@ -216,37 +278,69 @@ static inline bool __sched_tag_publish(uint8_t *state, __u64 *magic,
 /* Setters                                                                    */
 /* ------------------------------------------------------------------------- */
 
-static inline bool sched_tag_compute_set(uint8_t mask)
+static inline bool __sched_tag_compute_mask_valid(sched_tag_compute_mask_t mask)
 {
-    struct sched_hint *h = __sched_hint_slot();
+    return !(mask & (uint8_t)~SCHED_TAG_COMPUTE_MASK_ALL);
+}
 
+static inline bool sched_tag_compute_set(sched_tag_compute_mask_t mask)
+{
+    struct sched_hint *h;
+
+    if (!__sched_tag_compute_mask_valid(mask))
+        return false;
+    h = __sched_hint_slot();
     if (!h)
         return false;
     h->compute_dense = mask;
     return true;
 }
 
-static inline bool sched_tag_unshared_set(const void *lock)
+/*
+ * unshared has two exclusive roles: HELD and WAIT.  NONE clears the tag.
+ * HELD | WAIT and unknown bits are rejected without touching the slot.
+ */
+static inline bool __sched_tag_unshared_role_valid(
+    sched_tag_unshared_role_t role)
 {
-    struct sched_hint *h = __sched_hint_slot();
+    if (role & (uint8_t)~SCHED_TAG_UNSHARED_ROLE_ALL)
+        return false;
+    if ((role & SCHED_TAG_UNSHARED_HELD) &&
+        (role & SCHED_TAG_UNSHARED_WAIT))
+        return false;
+    return true;
+}
 
+static inline bool sched_tag_unshared_set(const void *lock,
+                                          sched_tag_unshared_role_t role)
+{
+    struct sched_hint *h;
+
+    if (!__sched_tag_unshared_role_valid(role))
+        return false;
+    h = __sched_hint_slot();
     if (!h)
         return false;
-    return __sched_tag_publish(&h->unshared, &h->unshared_magic,
-                               SCHED_HINT_UNSHARED_HELD,
+    if (!role)
+        return __sched_tag_publish(&h->unshared, &h->unshared_magic, 0, 0);
+    return __sched_tag_publish(&h->unshared, &h->unshared_magic, role,
                                sched_tag_key_ptr(lock));
 }
 
-static inline bool sched_tag_unshared_set_id(uint64_t id)
+static inline bool sched_tag_unshared_set_id(uint64_t id,
+                                              sched_tag_unshared_role_t role)
 {
-    struct sched_hint *h = __sched_hint_slot();
+    struct sched_hint *h;
 
+    if (!__sched_tag_unshared_role_valid(role))
+        return false;
+    h = __sched_hint_slot();
     if (!h)
         return false;
+    if (!role)
+        return __sched_tag_publish(&h->unshared, &h->unshared_magic, 0, 0);
     return __sched_tag_publish(&h->unshared, &h->unshared_magic,
-                               SCHED_HINT_UNSHARED_HELD |
-                                   SCHED_HINT_UNSHARED_GLOBAL,
-                               id);
+                               role | SCHED_TAG_UNSHARED_GLOBAL, id);
 }
 
 static inline bool sched_tag_atomic_set(const void *var)
@@ -256,7 +350,7 @@ static inline bool sched_tag_atomic_set(const void *var)
     if (!h)
         return false;
     return __sched_tag_publish(&h->atomic_dense, &h->atomic_magic,
-                               SCHED_HINT_ATOMIC_DENSE,
+                               SCHED_TAG_ATOMIC_DENSE,
                                sched_tag_key_ptr(var));
 }
 
@@ -267,31 +361,48 @@ static inline bool sched_tag_atomic_set_id(uint64_t id)
     if (!h)
         return false;
     return __sched_tag_publish(&h->atomic_dense, &h->atomic_magic,
-                               SCHED_HINT_ATOMIC_DENSE |
-                                   SCHED_HINT_ATOMIC_GLOBAL,
+                               SCHED_TAG_ATOMIC_DENSE |
+                                   SCHED_TAG_ATOMIC_GLOBAL,
                                id);
 }
 
-static inline bool sched_tag_memory_set(const void *page, uint8_t mode)
+static inline bool __sched_tag_memory_mode_valid(
+    sched_tag_memory_mode_t mode)
 {
-    struct sched_hint *h = __sched_hint_slot();
+    if (mode & (uint8_t)~SCHED_TAG_MEMORY_MODE_ALL)
+        return false;
+    if ((mode & SCHED_TAG_MEMORY_READ_MOSTLY) &&
+        (mode & SCHED_TAG_MEMORY_WRITE_HEAVY))
+        return false;
+    return true;
+}
 
+static inline bool sched_tag_memory_set(const void *page,
+                                        sched_tag_memory_mode_t mode)
+{
+    struct sched_hint *h;
+
+    if (!__sched_tag_memory_mode_valid(mode))
+        return false;
+    h = __sched_hint_slot();
     if (!h)
         return false;
-    mode &= SCHED_HINT_MEMORY_READ_MOSTLY | SCHED_HINT_MEMORY_WRITE_HEAVY;
     return __sched_tag_publish(&h->memory_dense, &h->memory_magic, mode,
                                mode ? __sched_tag_memory_page_key(page) : 0);
 }
 
-static inline bool sched_tag_memory_set_id(uint64_t id, uint8_t mode)
+static inline bool sched_tag_memory_set_id(uint64_t id,
+                                            sched_tag_memory_mode_t mode)
 {
-    struct sched_hint *h = __sched_hint_slot();
+    struct sched_hint *h;
 
+    if (!__sched_tag_memory_mode_valid(mode))
+        return false;
+    h = __sched_hint_slot();
     if (!h)
         return false;
-    mode &= SCHED_HINT_MEMORY_READ_MOSTLY | SCHED_HINT_MEMORY_WRITE_HEAVY;
     return __sched_tag_publish(&h->memory_dense, &h->memory_magic,
-                               mode ? (mode | SCHED_HINT_MEMORY_GLOBAL) : 0,
+                               mode ? (mode | SCHED_TAG_MEMORY_GLOBAL) : 0,
                                mode ? id : 0);
 }
 
@@ -302,7 +413,7 @@ static inline bool sched_tag_handoff_set(const void *obj)
     if (!h)
         return false;
     return __sched_tag_publish(&h->handoff, &h->handoff_magic,
-                               SCHED_HINT_HANDOFF_ACTIVE,
+                               SCHED_TAG_HANDOFF_ACTIVE,
                                sched_tag_key_ptr(obj));
 }
 
@@ -313,8 +424,8 @@ static inline bool sched_tag_handoff_set_id(uint64_t id)
     if (!h)
         return false;
     return __sched_tag_publish(&h->handoff, &h->handoff_magic,
-                               SCHED_HINT_HANDOFF_ACTIVE |
-                                   SCHED_HINT_HANDOFF_GLOBAL,
+                               SCHED_TAG_HANDOFF_ACTIVE |
+                                   SCHED_TAG_HANDOFF_GLOBAL,
                                id);
 }
 
@@ -328,9 +439,9 @@ static inline bool sched_tag_atomic_add_key(uint64_t key)
 
     if (!h || !key)
         return false;
-    if (!(h->atomic_dense & SCHED_HINT_ATOMIC_DENSE))
+    if (!(h->atomic_dense & SCHED_TAG_ATOMIC_DENSE))
         return false;
-    if (h->atomic_dense & SCHED_HINT_ATOMIC_GLOBAL)
+    if (h->atomic_dense & SCHED_TAG_ATOMIC_GLOBAL)
         return false;
     /* XOR is commutative, so set order does not matter. Each variable must
      * be added exactly once per region (callers should deduplicate). */
@@ -349,9 +460,9 @@ static inline bool sched_tag_atomic_add_id(uint64_t id)
 
     if (!h || !id)
         return false;
-    if (!(h->atomic_dense & SCHED_HINT_ATOMIC_DENSE))
+    if (!(h->atomic_dense & SCHED_TAG_ATOMIC_DENSE))
         return false;
-    if (!(h->atomic_dense & SCHED_HINT_ATOMIC_GLOBAL))
+    if (!(h->atomic_dense & SCHED_TAG_ATOMIC_GLOBAL))
         return false;
     h->atomic_magic ^= id;
     return true;
@@ -364,10 +475,10 @@ static inline bool sched_tag_memory_add(const void *addr)
 
     if (!h || !addr)
         return false;
-    if (!(h->memory_dense & (SCHED_HINT_MEMORY_READ_MOSTLY |
-                             SCHED_HINT_MEMORY_WRITE_HEAVY)))
+    if (!(h->memory_dense & (SCHED_TAG_MEMORY_READ_MOSTLY |
+                             SCHED_TAG_MEMORY_WRITE_HEAVY)))
         return false;
-    if (h->memory_dense & SCHED_HINT_MEMORY_GLOBAL)
+    if (h->memory_dense & SCHED_TAG_MEMORY_GLOBAL)
         return false;
     key = __sched_tag_memory_page_key(addr);
     if (!key)
@@ -382,10 +493,10 @@ static inline bool sched_tag_memory_add_id(uint64_t id)
 
     if (!h || !id)
         return false;
-    if (!(h->memory_dense & (SCHED_HINT_MEMORY_READ_MOSTLY |
-                             SCHED_HINT_MEMORY_WRITE_HEAVY)))
+    if (!(h->memory_dense & (SCHED_TAG_MEMORY_READ_MOSTLY |
+                             SCHED_TAG_MEMORY_WRITE_HEAVY)))
         return false;
-    if (!(h->memory_dense & SCHED_HINT_MEMORY_GLOBAL))
+    if (!(h->memory_dense & SCHED_TAG_MEMORY_GLOBAL))
         return false;
     h->memory_magic ^= id;
     return true;
@@ -402,9 +513,9 @@ static inline bool sched_tag_atomic_clear(void)
 
     if (!h)
         return false;
-    had_data = h->atomic_dense != SCHED_HINT_ATOMIC_NONE ||
+    had_data = h->atomic_dense != SCHED_TAG_ATOMIC_NONE ||
                h->atomic_magic != 0;
-    h->atomic_dense = SCHED_HINT_ATOMIC_NONE;
+    h->atomic_dense = SCHED_TAG_ATOMIC_NONE;
     h->atomic_magic = 0;
     return had_data;
 }
@@ -416,9 +527,9 @@ static inline bool sched_tag_memory_clear(void)
 
     if (!h)
         return false;
-    had_data = h->memory_dense != SCHED_HINT_MEMORY_NONE ||
+    had_data = h->memory_dense != SCHED_TAG_MEMORY_NONE ||
                h->memory_magic != 0;
-    h->memory_dense = SCHED_HINT_MEMORY_NONE;
+    h->memory_dense = SCHED_TAG_MEMORY_NONE;
     h->memory_magic = 0;
     return had_data;
 }

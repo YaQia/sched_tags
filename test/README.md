@@ -6,9 +6,9 @@
   `__sched_hint_register`
 - 不需要支持 `PR_SET_SCHED_HINT` 的内核
 - 覆盖：
-  - compute set / overwrite / clear
-  - unshared set / `_id` / clear
-  - memory set / add / `_id` / clear / 空集合 seed
+  - compute set / overwrite / clear / 未知位拒绝
+  - unshared HELD/WAIT role / 互斥与未知 role 拒绝 / clear
+  - memory set / add / `_id` / clear / 空集合 seed / 未知位与双模式拒绝
   - atomic set / add / `_id` / clear / exact set hash
   - handoff set / `_id` / NULL / clear
   - scope 嵌套 save/restore

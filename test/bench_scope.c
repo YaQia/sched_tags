@@ -22,9 +22,8 @@
 
 #include "../include/sched_tag.h"
 
-/* Library-side symbols, stubbed so we can use a fake slot. */
+/* Library-side symbol, stubbed so we can use a fake slot. */
 __thread struct sched_hint *__sched_hint_ptr;
-uint64_t __sched_tag_process_salt = 0x123456789ABCDEF0ULL;
 
 struct sched_hint *__sched_hint_register(void)
 {

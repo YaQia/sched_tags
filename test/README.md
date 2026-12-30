@@ -2,8 +2,7 @@
 
 `reader_tokens.c` 是纯用户态 tag API 单元测试：
 
-- 用 fake slot 提供 `__sched_hint_ptr` / `__sched_tag_process_salt` /
-  `__sched_hint_register`
+- 用 fake slot 提供 `__sched_hint_ptr` / `__sched_hint_register`
 - 不需要支持 `PR_SET_SCHED_HINT` 的内核
 - 覆盖：
   - compute set / overwrite / clear / 未知位拒绝

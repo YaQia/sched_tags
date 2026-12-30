@@ -36,9 +36,9 @@
 
 /*
  * Link users of this header with the library `libsched_tag.a`: it owns the
- * single per-thread registration, slot cache, process salt, and fork hook,
- * and this header is the inline API over it. A program that never uses tags
- * never references it, so the linker does not pull it in.
+ * single per-thread registration, slot cache, and fork hook, and this header
+ * is the inline API over it. A program that never uses tags never references
+ * it, so the linker does not pull it in.
  */
 
 #ifndef SCHED_TAG_H
@@ -131,7 +131,7 @@ typedef uint8_t sched_tag_unshared_role_t;
  * cell for the current thread.
  *
  * NULL                   — not yet registered (first use registers)
- * __SCHED_TAG_DISABLED  — registration failed; give up for this thread
+ * __SCHED_HINT_DISABLED — registration failed; give up for this thread
  * otherwise              — this thread's live slot
  */
 extern __thread struct sched_hint *__sched_hint_ptr
@@ -139,7 +139,7 @@ extern __thread struct sched_hint *__sched_hint_ptr
 
 /* Cache value for "registration failed, stop trying". Real slots are 64-byte
  * aligned userspace addresses, so 1 can never be one. */
-#define __SCHED_TAG_DISABLED ((struct sched_hint *)1)
+#define __SCHED_HINT_DISABLED ((struct sched_hint *)1)
 
 /*
  * Register the calling thread and return its slot, or NULL on failure.
@@ -161,18 +161,14 @@ static inline struct sched_hint *__sched_hint_slot(void)
 }
 
 /*
- * Process-wide salt for pointer identity keys. Every thread shares it, so the
- * same lock address maps to the same key inside one process.
- */
-extern uint64_t __sched_tag_process_salt;
-
-/*
  * Exact identity keys.
  *
- *   pointer key : hash64(ptr ^ per-process salt)
+ *   pointer key : hash64(ptr)
  *   static key  : hash64(id), or sched_tag_global_id(dev, ino)
  *
  * A null pointer / zero id maps to 0, which means "no key / no info".
+ * Pointer keys are only meaningful inside one process; the scheduler scopes
+ * them by the task's mm. Use the _id form for cross-process objects.
  */
 #define SCHED_TAG_HASH_MULT 0x9E3779B97F4A7C15ULL
 
@@ -187,8 +183,7 @@ static inline uint64_t sched_tag_key_ptr(const void *ptr)
 {
     if (!ptr)
         return 0;
-    return sched_tag_hash64((uint64_t)(uintptr_t)ptr ^
-                            __sched_tag_process_salt);
+    return sched_tag_hash64((uint64_t)(uintptr_t)ptr);
 }
 
 static inline uint64_t sched_tag_key_id(uint64_t id)
@@ -212,7 +207,7 @@ static inline uint64_t __sched_tag_memory_page_key(const void *addr)
     if (!addr)
         return 0;
     page = (uint64_t)(uintptr_t)addr >> SCHED_TAG_PAGE_SHIFT;
-    return sched_tag_hash64(page ^ __sched_tag_process_salt);
+    return sched_tag_hash64(page);
 }
 
 /* ------------------------------------------------------------------------- */
